@@ -64,6 +64,7 @@ export interface StoreSettings {
   store_whatsapp: string;
   min_delay_seconds: number;
   max_delay_seconds: number;
+  product_subcategories?: ProductSubcategoryDef[] | null; // Tipos de produto editáveis (Configurações)
 }
 
 export interface Investment {
@@ -90,32 +91,80 @@ export interface Customer {
   created_at: string;
 }
 
-export type ProductSubcategory =
-  | 'celular'
-  | 'tablet_relogio'
-  | 'capinha'
-  | 'pelicula'
-  | 'carregador_cabo'
-  | 'fone_audio'
-  | 'peca_tela'
-  | 'peca_bateria'
-  | 'peca_conector'
-  | 'peca_outros'
-  | 'outros';
+export type ProductCategory = 'device' | 'accessory' | 'part';
 
-export const PRODUCT_SUBCATEGORY_LABELS: Record<ProductSubcategory, string> = {
-  celular: '📱 Celular / Smartphone',
-  tablet_relogio: '⌚ Tablet / Smartwatch',
-  capinha: '🛡️ Capinha / Case',
-  pelicula: '✨ Película Protetora',
-  carregador_cabo: '🔌 Carregador / Cabo / Fonte',
-  fone_audio: '🎧 Fone / Caixa de Som',
-  peca_tela: '🔧 Peça: Tela / Display',
-  peca_bateria: '🔋 Peça: Bateria',
-  peca_conector: '⚡ Peça: Conector / Flex',
-  peca_outros: '🔩 Peça: Outros Componentes',
-  outros: '📦 Outros Produtos',
+export const PRODUCT_CATEGORY_LABELS: Record<ProductCategory, string> = {
+  device: 'Aparelho',
+  accessory: 'Acessório',
+  part: 'Peça de manutenção',
 };
+
+// Chave livre: os tipos são cadastrados em Configurações (settings.product_subcategories)
+export type ProductSubcategory = string;
+
+export interface ProductSubcategoryDef {
+  key: string;
+  label: string;
+  category: ProductCategory;
+}
+
+export const DEFAULT_PRODUCT_SUBCATEGORIES: ProductSubcategoryDef[] = [
+  { key: 'celular', label: '📱 Celular / Smartphone', category: 'device' },
+  { key: 'tablet_relogio', label: '⌚ Tablet / Smartwatch', category: 'device' },
+  { key: 'capinha', label: '🛡️ Capinha / Case', category: 'accessory' },
+  { key: 'pelicula', label: '✨ Película Protetora', category: 'accessory' },
+  { key: 'carregador_cabo', label: '🔌 Carregador / Cabo / Fonte', category: 'accessory' },
+  { key: 'fone_audio', label: '🎧 Fone / Caixa de Som', category: 'accessory' },
+  { key: 'peca_tela', label: '🔧 Peça: Tela / Display', category: 'part' },
+  { key: 'peca_bateria', label: '🔋 Peça: Bateria', category: 'part' },
+  { key: 'peca_conector', label: '⚡ Peça: Conector / Flex', category: 'part' },
+  { key: 'peca_outros', label: '🔩 Peça: Outros Componentes', category: 'part' },
+  { key: 'outros', label: '📦 Outros Produtos', category: 'accessory' },
+];
+
+export function getProductSubcategories(
+  settings?: Pick<StoreSettings, 'product_subcategories'> | null
+): ProductSubcategoryDef[] {
+  const custom = settings?.product_subcategories;
+  return Array.isArray(custom) && custom.length > 0
+    ? custom
+    : DEFAULT_PRODUCT_SUBCATEGORIES;
+}
+
+export function getSubcategoryLabel(
+  settings: Pick<StoreSettings, 'product_subcategories'> | null | undefined,
+  key?: string | null
+): string {
+  if (!key) return '';
+  const found =
+    getProductSubcategories(settings).find((s) => s.key === key) ||
+    DEFAULT_PRODUCT_SUBCATEGORIES.find((s) => s.key === key);
+  return found ? found.label : key;
+}
+
+// Meios de pagamento usados no caixa. 'nao_informado' = lançamentos antigos sem o meio registrado.
+export type PaymentMethod =
+  | 'dinheiro'
+  | 'pix'
+  | 'credito'
+  | 'debito'
+  | 'nao_informado';
+
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  dinheiro: 'Dinheiro',
+  pix: 'PIX',
+  credito: 'Cartão de Crédito',
+  debito: 'Cartão de Débito',
+  nao_informado: 'Não informado',
+};
+
+export interface PaymentRecord {
+  id: string;
+  amount: number;
+  method: PaymentMethod;
+  at: string;
+  user_name?: string;
+}
 
 export interface PurchaseHistoryEntry {
   id: string;
@@ -124,6 +173,12 @@ export interface PurchaseHistoryEntry {
   unit_cost: number;
   extra_cost: number;
   supplier_or_notes?: string;
+  supplier_name?: string;
+  // Ausente = compra antiga (sem controle de pagamento, não entra no caixa)
+  payment_method?: PaymentMethod | 'a_prazo';
+  due_date?: string | null; // Vencimento quando comprado a prazo
+  payments?: PaymentRecord[]; // Pagamentos feitos ao fornecedor
+  cost_folded?: boolean; // true = frete/extra já rateado no custo médio do item
 }
 
 export interface InventoryItem {
@@ -131,7 +186,7 @@ export interface InventoryItem {
   investment_id: string; // ID da planilha ou 'loja' para estoque próprio da loja
   origin_sale_id?: string | null;
   generation: number; // 1 = Lote inicial, 2 = 1ª Troca, 3 = 2ª Troca...
-  category: 'device' | 'accessory' | 'part';
+  category: ProductCategory;
   subcategory?: ProductSubcategory;
   brand: string;
   model: string;
@@ -162,6 +217,35 @@ export interface SalePaymentBreakdown {
   original_pending_amount?: number; // Valor pendente original antes da quitação
   pending_paid_at?: string | null;
   pending_paid_method?: string | null;
+  pending_payments?: PaymentRecord[]; // Cada recebimento do saldo pendente
+}
+
+export interface SaleItem {
+  id: string;
+  inventory_item_id: string | null;
+  name: string;
+  category: ProductCategory;
+  quantity: number;
+  unit_price: number; // Preço cobrado por unidade (0 quando é brinde)
+  unit_cost: number; // Custo unitário no momento da venda
+  is_gift: boolean;
+  warranty_days: number;
+  returned_quantity: number;
+}
+
+export interface SaleReturn {
+  id: string;
+  at: string;
+  items: Array<{
+    sale_item_id: string;
+    name: string;
+    quantity: number;
+    restocked: boolean;
+  }>;
+  refund_amount: number;
+  refund_method: PaymentMethod | 'sem_reembolso';
+  reason: string;
+  user_name: string;
 }
 
 export interface Sale {
@@ -188,6 +272,9 @@ export interface Sale {
   total_sale_final: number;
   payment_type: 'avista' | 'crediario' | 'cartao';
   payment_breakdown?: SalePaymentBreakdown;
+  items?: SaleItem[]; // Itens da venda (vendas antigas não têm)
+  returns?: SaleReturn[]; // Devoluções do cliente
+  down_payment_method?: PaymentMethod; // Meio da entrada (crediário)
   notes?: string;
   created_at: string;
 }
@@ -210,6 +297,7 @@ export interface Installment {
   discount_applied: number;
   paid_amount: number;
   paid_at?: string | null;
+  paid_method?: PaymentMethod | null;
   status: 'pending' | 'paid' | 'overdue' | 'renegotiated' | 'loss';
   last_collection_at?: string | null;
   collection_count: number;
@@ -248,8 +336,37 @@ export interface ServiceOrder {
   service_price: number;
   status: 'orcamento' | 'aprovado' | 'aguardando_peca' | 'em_bancada' | 'pronto' | 'entregue';
   warranty_days: number;
+  payments?: PaymentRecord[]; // Recebimentos do cliente por esta OS
+  is_warranty?: boolean; // Atendimento em garantia (sem cobrança, custo separado)
+  warranty_origin?: string; // Código da venda/OS de origem (ex: VEN-120, OS-0015)
+  approval_token?: string | null; // Token do link público de aprovação do orçamento
+  approval_status?: 'pending' | 'approved' | 'rejected' | null;
+  approval_at?: string | null;
+  approval_note?: string | null;
   created_at: string;
   completed_at?: string | null;
+}
+
+export type CashMovementKind = 'despesa' | 'sangria' | 'suprimento' | 'ajuste';
+
+export const CASH_MOVEMENT_KIND_LABELS: Record<CashMovementKind, string> = {
+  despesa: 'Despesa',
+  sangria: 'Sangria / Retirada',
+  suprimento: 'Suprimento / Entrada',
+  ajuste: 'Ajuste de saldo',
+};
+
+// Lançamentos manuais do caixa. Vendas, OS, parcelas e compras entram no caixa automaticamente.
+export interface CashMovement {
+  id: string;
+  kind: CashMovementKind;
+  direction: 'in' | 'out';
+  method: PaymentMethod;
+  amount: number;
+  description: string;
+  user_id: string;
+  user_name: string;
+  created_at: string;
 }
 
 export interface CollectionLog {

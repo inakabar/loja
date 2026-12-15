@@ -23,7 +23,7 @@ import {
   formatDateBR,
   isValidCPF,
 } from '@/lib/calculators/spintax-whatsapp';
-import { Sale } from '@/types/domain';
+import { PaymentMethod, Sale } from '@/types/domain';
 import {
   SaleDetailAndAdminModals,
   SaleRowActions,
@@ -71,6 +71,9 @@ export default function CrediarioPage() {
   const [discountStr, setDiscountStr] = useState<string>('0');
   const [discountReason, setDiscountReason] = useState<string>('');
   const [cashDownStr, setCashDownStr] = useState<string>('1000');
+  const [downPaymentMethod, setDownPaymentMethod] =
+    useState<PaymentMethod>('pix');
+  const [saleWarrantyDays, setSaleWarrantyDays] = useState<string>('90');
 
   // 5. Aparelho Recebido na Troca (Trade-In)
   const [hasTradeIn, setHasTradeIn] = useState<boolean>(true);
@@ -288,6 +291,8 @@ export default function CrediarioPage() {
         suggestedInstallmentValue: proposal.suggestedInstallmentValue,
         finalInstallmentValue: proposal.finalInstallmentValue,
         firstDueDate,
+        downPaymentMethod,
+        warrantyDays: Math.max(0, Number(saleWarrantyDays) || 0),
         notes:
           discountVal > 0
             ? `Motivo Desconto (R$ ${discountVal.toFixed(2)}): ${discountReason.trim()}`
@@ -655,6 +660,34 @@ export default function CrediarioPage() {
                   onChange={(e) => setCashDownStr(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-emerald-400 bg-emerald-50/30 font-bold text-emerald-950"
                 />
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
+                  <label className="inline-flex items-center gap-1">
+                    Entrada recebida em
+                    <select
+                      value={downPaymentMethod}
+                      onChange={(e) =>
+                        setDownPaymentMethod(e.target.value as PaymentMethod)
+                      }
+                      className="px-1.5 py-0.5 rounded border border-slate-300 bg-white font-semibold"
+                    >
+                      <option value="pix">PIX</option>
+                      <option value="dinheiro">Dinheiro</option>
+                      <option value="credito">Cartão de Crédito</option>
+                      <option value="debito">Cartão de Débito</option>
+                    </select>
+                  </label>
+                  <label className="inline-flex items-center gap-1">
+                    Garantia
+                    <input
+                      type="number"
+                      min="0"
+                      value={saleWarrantyDays}
+                      onChange={(e) => setSaleWarrantyDays(e.target.value)}
+                      className="w-14 px-1.5 py-0.5 rounded border border-slate-300 text-center"
+                    />
+                    dias
+                  </label>
+                </div>
               </div>
             </div>
 

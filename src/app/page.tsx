@@ -17,7 +17,15 @@ import {
   calculateInvestmentMetrics,
 } from '@/lib/calculators/crediario';
 import { formatCurrencyBRL } from '@/lib/calculators/spintax-whatsapp';
-import { USER_ROLE_LABELS } from '@/types/domain';
+import { PAYMENT_METHOD_LABELS, USER_ROLE_LABELS } from '@/types/domain';
+import {
+  buildCashLedger,
+  CASH_METHODS,
+  saleCostTotal,
+  saleGiftCost,
+  saleRefundTotal,
+  sumLedgerByMethod,
+} from '@/lib/calculators/caixa';
 
 export default function DashboardPage() {
   const {
@@ -27,6 +35,7 @@ export default function DashboardPage() {
     installments,
     serviceOrders,
     withdrawals,
+    cashMovements,
     settings,
     currentUser,
     hasRole,
@@ -64,8 +73,9 @@ export default function DashboardPage() {
       )
     : [];
 
+  // Recebido no ato, já descontando o que foi devolvido a clientes
   const lojaCashDown = lojaSales.reduce(
-    (acc, s) => acc + (Number(s.cash_down_payment) || 0),
+    (acc, s) => acc + (Number(s.cash_down_payment) || 0) - saleRefundTotal(s),
     0
   );
   const lojaPaidInstallments = lojaInstallments
@@ -92,12 +102,12 @@ export default function DashboardPage() {
   );
 
   // Custo dos produtos vendidos na loja para apurar lucro líquido das vendas da loja
-  const lojaSoldCost = lojaSales.reduce((acc, s) => {
-    const item = inventory.find((i) => i.id === s.sold_item_id);
-    if (!item) return acc;
-    const unitCost = (item.purchase_cost || 0) + (item.repair_cost || 0);
-    return acc + unitCost;
-  }, 0);
+  // Considera todos os itens e quantidades de cada venda (inclui o custo dos brindes)
+  const lojaSoldCost = lojaSales.reduce(
+    (acc, s) => acc + saleCostTotal(s, inventory),
+    0
+  );
+  const lojaGiftCost = lojaSales.reduce((acc, s) => acc + saleGiftCost(s), 0);
 
   const lojaCashRealized = Number(
     (lojaCashDown + lojaPaidInstallments).toFixed(2)
@@ -118,15 +128,42 @@ export default function DashboardPage() {
     ? serviceOrders.filter((os) => os.order_type === 'customer')
     : [];
 
-  const osGrossRevenue = customerServiceOrders.reduce(
+  // Só entram OS concluídas (pronto/entregue). Garantia fica separada: não fatura, só gera custo.
+  const finishedCustomerOs = customerServiceOrders.filter(
+    (os) => os.status === 'pronto' || os.status === 'entregue'
+  );
+  const paidWorkOs = finishedCustomerOs.filter((os) => !os.is_warranty);
+  const warrantyOs = customerServiceOrders.filter((os) => os.is_warranty);
+  const osGrossRevenue = paidWorkOs.reduce(
     (acc, os) => acc + (Number(os.service_price) || 0),
     0
   );
-  const osPartsCost = customerServiceOrders.reduce(
+  const osPartsCost = paidWorkOs.reduce(
     (acc, os) => acc + (Number(os.parts_cost) || 0),
     0
   );
-  const osNetProfit = Number((osGrossRevenue - osPartsCost).toFixed(2));
+  const osWarrantyCost = warrantyOs.reduce(
+    (acc, os) => acc + (Number(os.parts_cost) || 0),
+    0
+  );
+  const osNetProfit = Number(
+    (osGrossRevenue - osPartsCost - osWarrantyCost).toFixed(2)
+  );
+
+  // Dinheiro que existe em caixa agora (livro-caixa)
+  const canSeeCash =
+    hasRole('venda_loja') || hasRole('venda_investimento') || hasRole('manutencao');
+  const cashBalances = sumLedgerByMethod(
+    buildCashLedger({
+      sales,
+      installments,
+      serviceOrders,
+      inventory,
+      cashMovements,
+      withdrawals,
+    })
+  );
+  const cashTotal = CASH_METHODS.reduce((acc, m) => acc + cashBalances[m], 0);
 
   // 4. Soma Consolidada Geral (Planilhas + Vendas da Loja + Manutenção OS)
   const planilhasSum = investmentReports.reduce(
@@ -219,6 +256,35 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {canSeeCash && (
+        <Link
+          href="/caixa"
+          className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl px-4 py-3"
+        >
+          <div>
+            <span className="text-[11px] text-slate-300 block">
+              Em caixa agora
+            </span>
+            <strong className="text-xl font-black">
+              {formatCurrencyBRL(cashTotal)}
+            </strong>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-300">
+            {CASH_METHODS.filter((m) => cashBalances[m] !== 0).map((m) => (
+              <span key={m}>
+                {PAYMENT_METHOD_LABELS[m]}:{' '}
+                <strong className="text-white">
+                  {formatCurrencyBRL(cashBalances[m])}
+                </strong>
+              </span>
+            ))}
+            <span className="inline-flex items-center gap-1 font-bold text-emerald-300">
+              Abrir Caixa <ArrowRight className="w-3.5 h-3.5" />
+            </span>
+          </div>
+        </Link>
+      )}
+
       {/* Faixa Horizontal Compacta de Indicadores (Soma Geral: Planilhas + Loja + OS) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <div className="bg-white border border-slate-200 rounded-xl px-3.5 py-2.5">
@@ -232,7 +298,7 @@ export default function DashboardPage() {
 
         <div className="bg-white border border-slate-200 rounded-xl px-3.5 py-2.5">
           <span className="text-[11px] text-slate-500 block">
-            Caixa Líquido (Planilhas + Loja + OS)
+            Caixa Gerado Acumulado (Planilhas + Loja + OS)
           </span>
           <strong className="text-sm font-bold text-emerald-700">
             {formatCurrencyBRL(consolidated.cashRealized)}
@@ -312,6 +378,12 @@ export default function DashboardPage() {
                   {formatCurrencyBRL(lojaStockValue)}
                 </strong>
               </span>
+              <span>
+                Brindes (custo):{' '}
+                <strong className="text-amber-700">
+                  -{formatCurrencyBRL(lojaGiftCost)}
+                </strong>
+              </span>
             </div>
           </div>
           <div className="text-right">
@@ -335,6 +407,7 @@ export default function DashboardPage() {
               <Wrench className="w-4 h-4 text-cyan-600" />
               <span>
                 Bancada de Manutenção / OS de Clientes (
+                {finishedCustomerOs.length} concluídas de{' '}
                 {customerServiceOrders.length} OS)
               </span>
             </div>
@@ -349,6 +422,12 @@ export default function DashboardPage() {
                 Custo de Peças:{' '}
                 <strong className="text-rose-600">
                   -{formatCurrencyBRL(osPartsCost)}
+                </strong>
+              </span>
+              <span>
+                Custo com Garantias ({warrantyOs.length}):{' '}
+                <strong className="text-violet-700">
+                  -{formatCurrencyBRL(osWarrantyCost)}
                 </strong>
               </span>
             </div>

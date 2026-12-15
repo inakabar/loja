@@ -29,7 +29,7 @@ import {
   isValidCPF,
 } from '@/lib/calculators/spintax-whatsapp';
 import {
-  PRODUCT_SUBCATEGORY_LABELS,
+  getSubcategoryLabel,
   Sale,
   SalePaymentBreakdown,
 } from '@/types/domain';
@@ -41,6 +41,8 @@ import {
 interface CartRow {
   itemId: string;
   quantity: number;
+  isGift: boolean; // Brinde: sai do estoque sem cobrar
+  warrantyDays: number;
 }
 
 export default function VendasPage() {
@@ -195,6 +197,9 @@ export default function VendasPage() {
         {
           itemId: currentHighlightedProduct.id,
           quantity: Math.min(maxStock, requestedQty),
+          isGift: false,
+          // Aparelho sai com 90 dias de garantia por padrão; ajuste por item no carrinho
+          warrantyDays: currentHighlightedProduct.category === 'device' ? 90 : 0,
         },
       ];
     });
@@ -210,25 +215,45 @@ export default function VendasPage() {
     );
   };
 
+  const handleUpdateCartRow = (
+    itemId: string,
+    partial: Partial<Pick<CartRow, 'isGift' | 'warrantyDays'>>
+  ) => {
+    setCart((prev) =>
+      prev.map((r) => (r.itemId === itemId ? { ...r, ...partial } : r))
+    );
+  };
+
   const handleRemoveFromCart = (itemId: string) => {
     setCart((prev) => prev.filter((r) => r.itemId !== itemId));
   };
 
-  const activeCartRows: Array<{
+  type ActiveCartRow = {
     item: (typeof inventory)[number];
     quantity: number;
-  }> = cart
+    isGift: boolean;
+    warrantyDays: number;
+  };
+  const activeCartRows: ActiveCartRow[] = cart
     .map((r) => {
       const found = inventory.find((i) => i.id === r.itemId);
-      return found ? { item: found, quantity: r.quantity } : null;
+      return found
+        ? {
+            item: found,
+            quantity: r.quantity,
+            isGift: r.isGift,
+            warrantyDays: r.warrantyDays,
+          }
+        : null;
     })
-    .filter(Boolean) as Array<{
-    item: (typeof inventory)[number];
-    quantity: number;
-  }>;
+    .filter(Boolean) as ActiveCartRow[];
+
+  // Valor cobrado por linha: brinde não soma na venda
+  const lineTotal = (row: ActiveCartRow) =>
+    row.isGift ? 0 : Number(row.item.suggested_price || 0) * row.quantity;
 
   const grossCartTotal = activeCartRows.reduce(
-    (acc, row) => acc + Number(row.item.suggested_price || 0) * row.quantity,
+    (acc, row) => acc + lineTotal(row),
     0
   );
 
@@ -357,7 +382,7 @@ export default function VendasPage() {
       return;
     }
 
-    setWhatsappTargetCustomerId(selectedCustomerId || customers[0]?.id || '');
+    setWhatsappTargetCustomerId(selectedCustomerId || '');
     const cust = customers.find((c) => c.id === selectedCustomerId);
     setWhatsappCustomPhone(cust?.phone_whatsapp || '');
     setShowSummaryModal(true);
@@ -398,10 +423,16 @@ export default function VendasPage() {
       `Cliente: ${customerName}`,
       ``,
       `*Itens da Venda:*`,
-      ...activeCartRows.map(
-        (r) =>
-          `• ${r.quantity}x ${r.item.brand} ${r.item.model} ${r.item.storage || ''} ${r.item.color || ''} — ${formatCurrencyBRL(Number(r.item.suggested_price || 0) * r.quantity)}`.trim()
-      ),
+      ...activeCartRows.map((r) => {
+        const desc =
+          `${r.quantity}x ${r.item.brand} ${r.item.model} ${r.item.storage || ''} ${r.item.color || ''}`
+            .replace(/\s+/g, ' ')
+            .trim();
+        const price = r.isGift ? 'BRINDE' : formatCurrencyBRL(lineTotal(r));
+        const warranty =
+          r.warrantyDays > 0 ? ` (garantia ${r.warrantyDays} dias)` : '';
+        return `• ${desc} — ${price}${warranty}`;
+      }),
       ``,
       `Subtotal Tabelado: ${formatCurrencyBRL(grossCartTotal)}`,
     ];
@@ -491,6 +522,8 @@ export default function VendasPage() {
         items: activeCartRows.map((r) => ({
           itemId: r.item.id,
           quantity: r.quantity,
+          isGift: r.isGift,
+          warrantyDays: r.warrantyDays,
         })),
         discount: discountVal,
         discountReason: discountReason.trim() || undefined,
@@ -997,11 +1030,10 @@ export default function VendasPage() {
                     <div className="flex flex-wrap gap-2 text-[11px] text-slate-600">
                       {currentHighlightedProduct.subcategory && (
                         <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
-                          {
-                            PRODUCT_SUBCATEGORY_LABELS[
-                              currentHighlightedProduct.subcategory
-                            ]
-                          }
+                          {getSubcategoryLabel(
+                            settings,
+                            currentHighlightedProduct.subcategory
+                          )}
                         </span>
                       )}
                       {currentHighlightedProduct.color && (
@@ -1050,10 +1082,14 @@ export default function VendasPage() {
                     </div>
                   ) : (
                     <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                      {activeCartRows.map(({ item, quantity }) => (
+                      {activeCartRows.map((row) => {
+                        const { item, quantity } = row;
+                        return (
                         <div
                           key={item.id}
-                          className="p-2.5 bg-white flex flex-wrap items-center justify-between gap-2"
+                          className={`p-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                            row.isGift ? 'bg-amber-50' : 'bg-white'
+                          }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="font-bold text-slate-900">
@@ -1075,6 +1111,38 @@ export default function VendasPage() {
                                 </strong>
                               </span>
                             </div>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
+                              <label className="inline-flex items-center gap-1 cursor-pointer font-semibold">
+                                <input
+                                  type="checkbox"
+                                  checked={row.isGift}
+                                  onChange={(e) =>
+                                    handleUpdateCartRow(item.id, {
+                                      isGift: e.target.checked,
+                                    })
+                                  }
+                                />
+                                Brinde (não cobrar)
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                Garantia
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={row.warrantyDays}
+                                  onChange={(e) =>
+                                    handleUpdateCartRow(item.id, {
+                                      warrantyDays: Math.max(
+                                        0,
+                                        Number(e.target.value) || 0
+                                      ),
+                                    })
+                                  }
+                                  className="w-14 px-1.5 py-0.5 rounded border border-slate-300 text-center"
+                                />
+                                dias
+                              </label>
+                            </div>
                           </div>
 
                           <div className="flex items-center gap-2">
@@ -1091,10 +1159,14 @@ export default function VendasPage() {
                               }
                               className="w-16 px-2 py-1 rounded border border-slate-300 text-center font-bold"
                             />
-                            <div className="w-24 text-right font-bold text-emerald-700">
-                              {formatCurrencyBRL(
-                                Number(item.suggested_price || 0) * quantity
-                              )}
+                            <div
+                              className={`w-24 text-right font-bold ${
+                                row.isGift ? 'text-amber-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {row.isGift
+                                ? 'BRINDE'
+                                : formatCurrencyBRL(lineTotal(row))}
                             </div>
                             <button
                               type="button"
@@ -1105,7 +1177,8 @@ export default function VendasPage() {
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1612,24 +1685,31 @@ export default function VendasPage() {
               <div className="font-bold text-slate-700 uppercase text-[10px]">
                 Produtos Vendidos ({activeCartRows.length})
               </div>
-              {activeCartRows.map(({ item, quantity }) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between text-slate-800 font-medium"
-                >
-                  <span>
-                    {quantity}x {item.brand} {item.model}{' '}
-                    {item.storage || item.color
-                      ? `(${[item.storage, item.color].filter(Boolean).join(' • ')})`
-                      : ''}
-                  </span>
-                  <span className="font-bold">
-                    {formatCurrencyBRL(
-                      Number(item.suggested_price || 0) * quantity
-                    )}
-                  </span>
-                </div>
-              ))}
+              {activeCartRows.map((row) => {
+                const { item, quantity } = row;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between text-slate-800 font-medium"
+                  >
+                    <span>
+                      {quantity}x {item.brand} {item.model}{' '}
+                      {item.storage || item.color
+                        ? `(${[item.storage, item.color].filter(Boolean).join(' • ')})`
+                        : ''}
+                      {row.warrantyDays > 0 && (
+                        <span className="text-[10px] text-slate-500">
+                          {' '}
+                          • garantia {row.warrantyDays} dias
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-bold">
+                      {row.isGift ? 'BRINDE' : formatCurrencyBRL(lineTotal(row))}
+                    </span>
+                  </div>
+                );
+              })}
               {discountVal > 0 && (
                 <div className="flex items-center justify-between text-amber-700 pt-1 border-t border-slate-200">
                   <span>Desconto ({discountReason}):</span>
@@ -1867,8 +1947,7 @@ export default function VendasPage() {
               />
               <input
                 type="text"
-                required
-                placeholder="WhatsApp (Ex: 5511999999999)"
+                placeholder="WhatsApp (opcional • Ex: 5511999999999)"
                 value={newCustPhone}
                 onChange={(e) => setNewCustPhone(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300"

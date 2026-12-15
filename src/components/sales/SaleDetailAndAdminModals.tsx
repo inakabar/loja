@@ -22,6 +22,7 @@ import {
   formatDateBR,
 } from '@/lib/calculators/spintax-whatsapp';
 import { Sale, SalePaymentBreakdown } from '@/types/domain';
+import { SaleItemsAndReturns } from './SaleItemsAndReturns';
 
 export function buildPaymentBreakdownSummary(pb?: SalePaymentBreakdown): string {
   if (!pb) return '';
@@ -419,6 +420,8 @@ export function SaleDetailAndAdminModals({
                   )}
                 </div>
               </div>
+
+              <SaleItemsAndReturns saleId={viewingSale.id} />
 
               {/* Detalhamento Financeiro & Métodos de Pagamento */}
               <div className="p-3.5 rounded-xl bg-slate-900 text-white space-y-2">

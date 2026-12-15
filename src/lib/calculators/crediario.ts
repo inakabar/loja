@@ -246,8 +246,16 @@ export function calculateInvestmentMetrics(
       0
     );
 
+  // Recebido no ato, já descontando reembolsos de devoluções
   const cashDownPaymentsReceived = invSales.reduce(
-    (acc, s) => acc + (s.cash_down_payment || 0),
+    (acc, s) =>
+      acc +
+      (s.cash_down_payment || 0) -
+      (s.returns || []).reduce(
+        (sum, r) =>
+          sum + (r.refund_method === 'sem_reembolso' ? 0 : r.refund_amount || 0),
+        0
+      ),
     0
   );
 
@@ -331,8 +339,9 @@ export function calculateInvestmentMetrics(
     (i) => i.status === 'in_stock' || i.status === 'in_repair'
   );
   const stockValueAtCost = availableStock.reduce(
+    // repair_cost é um valor total do item (não por unidade): soma uma vez só
     (acc, i) =>
-      acc + ((i.purchase_cost || 0) + (i.repair_cost || 0)) * (i.quantity || 1),
+      acc + (i.purchase_cost || 0) * (i.quantity || 1) + (i.repair_cost || 0),
     0
   );
   const stockValueAtSuggestedPrice = availableStock.reduce(

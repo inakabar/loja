@@ -24,6 +24,12 @@ import {
   isValidCPF,
 } from '@/lib/calculators/spintax-whatsapp';
 import { ServiceOrder, ServiceOrderPartUsage } from '@/types/domain';
+import { ServiceOrderRowExtras } from '@/components/os/ServiceOrderRowExtras';
+import {
+  PurchasePaymentChoice,
+  PurchasePaymentFields,
+} from '@/components/purchases/PurchasePaymentFields';
+import { isWarrantyActive } from '@/lib/calculators/caixa';
 
 const DEFAULT_CHECKLIST_ITEMS = [
   'Liga normalmente',
@@ -49,6 +55,8 @@ export default function ManutencaoPage() {
     deleteServiceOrder,
     updateServiceOrderStatus,
     confirmServiceOrderPartPurchase,
+    sales,
+    refreshData,
   } = useStore();
 
   const isAdmin = hasRole('admin');
@@ -107,6 +115,15 @@ export default function ManutencaoPage() {
   const [confirmBuyQty, setConfirmBuyQty] = useState('1');
   const [confirmBuyResalePrice, setConfirmBuyResalePrice] = useState('');
   const [confirmBuySupplier, setConfirmBuySupplier] = useState('');
+  const [confirmBuyPayment, setConfirmBuyPayment] =
+    useState<PurchasePaymentChoice>('pix');
+  const [confirmBuyDueDate, setConfirmBuyDueDate] = useState('');
+
+  // Nova OS: garantia e orçamento aguardando OK do cliente
+  const [isWarrantyOs, setIsWarrantyOs] = useState(false);
+  const [warrantyOrigin, setWarrantyOrigin] = useState('');
+  const [startAsQuote, setStartAsQuote] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   // Modal: Visualizar / Imprimir / Enviar Ordem de Serviço Profissional para o Cliente
   const [viewingOsReceipt, setViewingOsReceipt] =
@@ -182,8 +199,32 @@ export default function ManutencaoPage() {
   });
 
   const stockPartsAvailable = inventory.filter(
-    (i) => i.category === 'part' && i.status === 'in_stock' && i.quantity > 0
+    (i) =>
+      (i.category === 'part' || i.category === 'accessory') &&
+      i.status === 'in_stock' &&
+      i.quantity > 0
   );
+
+  // Vendas e OS do cliente ainda dentro da garantia (para vincular um atendimento em garantia)
+  const warrantyOriginOptions: string[] = selectedCustomerId
+    ? [
+        ...sales
+          .filter((sl) => sl.customer_id === selectedCustomerId)
+          .flatMap((sl) =>
+            (sl.items || [])
+              .filter((it) => isWarrantyActive(sl.created_at, it.warranty_days))
+              .map((it) => `${sl.code} • ${it.name}`)
+          ),
+        ...serviceOrders
+          .filter(
+            (so) =>
+              so.customer_id === selectedCustomerId &&
+              so.completed_at &&
+              isWarrantyActive(so.completed_at, so.warranty_days)
+          )
+          .map((so) => `${so.code} • ${so.device_model}`),
+      ]
+    : [];
 
   const handleToggleChecklistItem = (item: string) => {
     setCheckedItems((prev) =>
@@ -253,6 +294,9 @@ export default function ManutencaoPage() {
     setServicePrice('380');
     setUsedParts([]);
     setManualExtraPartsCost('0');
+    setIsWarrantyOs(false);
+    setWarrantyOrigin('');
+    setStartAsQuote(false);
     setShowModal(true);
   };
 
@@ -343,9 +387,21 @@ export default function ManutencaoPage() {
       used_parts: finalUsedParts,
       parts_cost: totalPartsCostPreview,
       service_price:
-        orderType === 'internal_stock' ? 0 : Number(servicePrice) || 0,
-      status: hasPartToBuy ? 'aguardando_peca' : 'em_bancada',
+        orderType === 'internal_stock' || isWarrantyOs
+          ? 0
+          : Number(servicePrice) || 0,
+      status:
+        orderType === 'customer' && startAsQuote
+          ? 'orcamento'
+          : hasPartToBuy
+          ? 'aguardando_peca'
+          : 'em_bancada',
       warranty_days: Number(warrantyDays) || 90,
+      is_warranty: orderType === 'customer' && isWarrantyOs,
+      warranty_origin:
+        orderType === 'customer' && isWarrantyOs
+          ? warrantyOrigin.trim() || undefined
+          : undefined,
     });
 
     setShowModal(false);
@@ -362,6 +418,8 @@ export default function ManutencaoPage() {
     setConfirmBuyQty(String(part.quantity || 1));
     setConfirmBuyResalePrice('');
     setConfirmBuySupplier('');
+    setConfirmBuyPayment('pix');
+    setConfirmBuyDueDate('');
   };
 
   const handleConfirmPartPurchaseSubmit = (e: React.FormEvent) => {
@@ -377,6 +435,8 @@ export default function ManutencaoPage() {
       ),
       suggestedResalePrice: Number(confirmBuyResalePrice) || undefined,
       supplierNotes: confirmBuySupplier.trim() || undefined,
+      paymentMethod: confirmBuyPayment,
+      dueDate: confirmBuyDueDate || null,
     });
     setBuyingPartContext(null);
   };
@@ -410,6 +470,18 @@ export default function ManutencaoPage() {
             Vincule clientes da base, registre checklist de entrada, peças do estoque ou peças que precisam ser compradas e gere a OS para o cliente.
           </p>
         </div>
+        <button
+          onClick={async () => {
+            setRefreshing(true);
+            await refreshData();
+            setRefreshing(false);
+          }}
+          disabled={refreshing}
+          title="Busca no servidor as respostas dos clientes aos orçamentos enviados"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 text-xs font-bold cursor-pointer"
+        >
+          <span>{refreshing ? 'Atualizando...' : 'Atualizar respostas dos clientes'}</span>
+        </button>
         <button
           onClick={handleOpenNewOsModal}
           className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-bold cursor-pointer"
@@ -564,9 +636,11 @@ export default function ManutencaoPage() {
                       </td>
 
                       <td className="py-2.5 px-3 text-right font-bold text-emerald-700">
-                        {os.order_type === 'customer'
-                          ? formatCurrencyBRL(os.service_price)
-                          : 'Interno (Troca)'}
+                        {os.order_type !== 'customer'
+                          ? 'Interno (Troca)'
+                          : os.is_warranty
+                          ? 'Garantia (sem custo)'
+                          : formatCurrencyBRL(os.service_price)}
                       </td>
 
                       <td className="py-2.5 px-3">
@@ -604,7 +678,8 @@ export default function ManutencaoPage() {
                         )}
                       </td>
 
-                      <td className="py-2.5 px-3 text-right">
+                      <td className="py-2.5 px-3 text-right space-y-1.5">
+                        <ServiceOrderRowExtras os={os} />
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
@@ -705,18 +780,14 @@ export default function ManutencaoPage() {
                 </div>
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Fornecedor / Observação da Compra (Opcional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="Ex: Distribuidora Centro — Garantia 90d"
-                  value={confirmBuySupplier}
-                  onChange={(e) => setConfirmBuySupplier(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300"
-                />
-              </div>
+              <PurchasePaymentFields
+                supplierName={confirmBuySupplier}
+                onSupplierNameChange={setConfirmBuySupplier}
+                paymentMethod={confirmBuyPayment}
+                onPaymentMethodChange={setConfirmBuyPayment}
+                dueDate={confirmBuyDueDate}
+                onDueDateChange={setConfirmBuyDueDate}
+              />
 
               <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
                 <div className="font-bold flex items-center gap-1">
@@ -1363,6 +1434,56 @@ export default function ManutencaoPage() {
                 )}
               </div>
 
+              {orderType === 'customer' && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={startAsQuote}
+                      onChange={(e) => setStartAsQuote(e.target.checked)}
+                    />
+                    Abrir como orçamento e aguardar o OK do cliente
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Depois de salvar, use &quot;Pedir OK do cliente&quot; na lista
+                    para enviar o link de aprovação pelo WhatsApp.
+                  </p>
+                  <label className="flex items-center gap-1.5 font-bold text-violet-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isWarrantyOs}
+                      onChange={(e) => setIsWarrantyOs(e.target.checked)}
+                    />
+                    Atendimento em garantia (sem cobrança do cliente)
+                  </label>
+                  {isWarrantyOs && (
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Venda ou OS de origem da garantia
+                      </label>
+                      <input
+                        type="text"
+                        list="warranty-origin-options"
+                        placeholder="Ex: VEN-120 ou OS-015"
+                        value={warrantyOrigin}
+                        onChange={(e) => setWarrantyOrigin(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-violet-300 bg-white"
+                      />
+                      <datalist id="warranty-origin-options">
+                        {warrantyOriginOptions.map((opt) => (
+                          <option key={opt} value={opt} />
+                        ))}
+                      </datalist>
+                      <span className="text-[10px] text-slate-500">
+                        {warrantyOriginOptions.length > 0
+                          ? `${warrantyOriginOptions.length} compra(s)/serviço(s) deste cliente dentro da garantia.`
+                          : 'Nenhuma venda ou OS deste cliente com garantia vigente registrada no sistema.'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* 5. Valores e Garantia */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
@@ -1382,7 +1503,7 @@ export default function ManutencaoPage() {
                   </span>
                 </div>
 
-                {orderType === 'customer' && (
+                {orderType === 'customer' && !isWarrantyOs && (
                   <div>
                     <label className="block font-bold text-emerald-800 mb-1">
                       Valor Cobrado do Cliente (R$) *
@@ -1698,6 +1819,10 @@ export default function ManutencaoPage() {
                   <strong>
                     {deletingOs.device_brand} {deletingOs.device_model}
                   </strong>
+                </p>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  As peças desta OS voltam para o estoque e os valores já
+                  recebidos saem do caixa.
                 </p>
               </div>
             </div>

@@ -13,6 +13,8 @@ import {
   serializeUserForDb,
 } from '@/lib/supabase/initial-seed';
 import { AppUser, InventoryItem, Sale, ServiceOrder } from '@/types/domain';
+import { getSessionUser, hashPassword, isAdmin } from '@/lib/auth/session';
+import { randomBytes } from 'crypto';
 
 const ALLOWED_TABLES = new Set([
   'store_settings',
@@ -25,7 +27,93 @@ const ALLOWED_TABLES = new Set([
   'installments',
   'service_orders',
   'collection_logs',
+  'cash_movements',
 ]);
+
+// Tabelas que só o Admin pode gravar
+const ADMIN_ONLY_TABLES = new Set(['app_users', 'store_settings']);
+
+type AdminClient = ReturnType<typeof getAdminClient>;
+
+function unauthorized() {
+  return NextResponse.json(
+    { ok: false, connected: true, authenticated: false, error: 'Sessão expirada. Entre novamente.' },
+    { status: 401 }
+  );
+}
+
+function forbidden() {
+  return NextResponse.json(
+    { ok: false, error: 'Apenas o Administrador pode executar esta ação.' },
+    { status: 403 }
+  );
+}
+
+/**
+ * Prepara usuários para gravação: senha nova é sempre convertida em hash;
+ * sem senha informada, mantém a que já está no banco.
+ */
+async function serializeUsersWithPasswords(
+  supabase: AdminClient,
+  incoming: AppUser[]
+) {
+  const ids = incoming.map((u) => u.id);
+  const { data } = await supabase.from('app_users').select('*').in('id', ids);
+  const storedById = new Map<string, string>();
+  for (const row of data || []) {
+    const parsed = deserializeUserFromDb(row as Record<string, unknown>);
+    storedById.set(parsed.id, parsed.password || '');
+  }
+  return incoming.map((u) => {
+    const given = (u.password || '').trim();
+    const stored = given
+      ? hashPassword(given)
+      : storedById.get(u.id) || hashPassword(randomBytes(24).toString('hex'));
+    return serializeUserForDb(u, stored);
+  });
+}
+
+function withoutPassword(user: AppUser): AppUser {
+  const { password: _password, ...rest } = user;
+  void _password;
+  return rest;
+}
+
+// Remove campos opcionais vazios para não depender de colunas novas quando não são usadas
+function stripEmpty<T extends Record<string, unknown>>(row: T, keys: string[]): T {
+  const copy: Record<string, unknown> = { ...row };
+  for (const k of keys) {
+    if (copy[k] === null || copy[k] === undefined) delete copy[k];
+  }
+  return copy as T;
+}
+
+type DbRows = Record<string, unknown> | Record<string, unknown>[];
+
+function formatForTable(table: string, data: unknown): DbRows {
+  const mapRows = (fn: (row: never) => unknown): DbRows =>
+    (Array.isArray(data)
+      ? data.map((r) => fn(r as never))
+      : fn(data as never)) as DbRows;
+  if (table === 'inventory_items') {
+    return mapRows((i: InventoryItem) => serializeInventoryForDb(i));
+  }
+  if (table === 'service_orders') {
+    return mapRows((so: ServiceOrder) => serializeServiceOrderForDb(so));
+  }
+  if (table === 'sales') {
+    return mapRows((sl: Sale) => serializeSaleForDb(sl));
+  }
+  if (table === 'installments') {
+    return mapRows((r: Record<string, unknown>) => stripEmpty(r, ['paid_method']));
+  }
+  if (table === 'store_settings') {
+    return mapRows((r: Record<string, unknown>) =>
+      stripEmpty(r, ['product_subcategories'])
+    );
+  }
+  return data as DbRows;
+}
 
 export async function GET() {
   if (!isSupabaseConfigured()) {
@@ -34,6 +122,40 @@ export async function GET() {
 
   try {
     const supabase = getAdminClient();
+
+    // Primeira execução: garante configuração inicial e 1 usuário Admin para login
+    const { count: userCount, error: countError } = await supabase
+      .from('app_users')
+      .select('id', { count: 'exact', head: true });
+    if (countError) throw new Error(countError.message);
+    if (!userCount) {
+      const seed = buildInitialSeed();
+      await supabase.from('store_settings').upsert(seed.settings);
+      await supabase
+        .from('app_users')
+        .upsert(
+          seed.users.map((u) =>
+            serializeUserForDb(u, hashPassword(u.password || 'admin123'))
+          )
+        );
+    }
+
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) {
+      const { data: publicSettings } = await supabase
+        .from('store_settings')
+        .select('store_name')
+        .limit(1);
+      return NextResponse.json(
+        {
+          connected: true,
+          authenticated: false,
+          storeName: publicSettings?.[0]?.store_name || null,
+        },
+        { status: 401 }
+      );
+    }
+
     const [
       { data: settings },
       { data: usersRaw },
@@ -45,6 +167,7 @@ export async function GET() {
       { data: installments },
       { data: serviceOrders },
       { data: collectionLogs },
+      { data: cashMovements, error: cashMovementsError },
     ] = await Promise.all([
       supabase.from('store_settings').select('*').limit(1),
       supabase.from('app_users').select('*').order('created_at', { ascending: true }),
@@ -80,34 +203,19 @@ export async function GET() {
         .from('collection_logs')
         .select('*')
         .order('sent_at', { ascending: false }),
+      supabase
+        .from('cash_movements')
+        .select('*')
+        .order('created_at', { ascending: false }),
     ]);
 
-    // Garante apenas que exista a configuração inicial e ao menos 1 usuário Admin para login
-    if (!usersRaw || usersRaw.length === 0) {
-      const seed = buildInitialSeed();
-      await supabase.from('store_settings').upsert(seed.settings);
-      await supabase
-        .from('app_users')
-        .upsert(seed.users.map((u) => serializeUserForDb(u)));
-
-      return NextResponse.json({
-        connected: true,
-        settings: seed.settings,
-        users: seed.users,
-        investments: investments || [],
-        withdrawals: withdrawals || [],
-        customers: customers || [],
-        inventory: inventory || [],
-        sales: sales || [],
-        installments: installments || [],
-        serviceOrders: serviceOrders || [],
-        collectionLogs: collectionLogs || [],
-      });
-    }
-
-    const users = (usersRaw || []).map((row) =>
-      deserializeUserFromDb(row as Record<string, unknown>)
+    // Somente o Admin recebe a lista completa de usuários; senhas nunca saem do servidor
+    const allUsers = (usersRaw || []).map((row) =>
+      withoutPassword(deserializeUserFromDb(row as Record<string, unknown>))
     );
+    const users = isAdmin(sessionUser)
+      ? allUsers
+      : allUsers.filter((u) => u.id === sessionUser.id);
     const inventoryParsed = (inventory || []).map((row) =>
       deserializeInventoryFromDb(row as Record<string, unknown>)
     );
@@ -120,6 +228,10 @@ export async function GET() {
 
     return NextResponse.json({
       connected: true,
+      authenticated: true,
+      currentUserId: sessionUser.id,
+      // true = a migração 2026-12-14 ainda não foi aplicada no banco
+      schemaOutdated: Boolean(cashMovementsError),
       settings: settings?.[0] || null,
       users,
       investments: investments || [],
@@ -130,6 +242,10 @@ export async function GET() {
       installments: installments || [],
       serviceOrders: serviceOrdersParsed,
       collectionLogs: collectionLogs || [],
+      cashMovements: (cashMovements || []).map((m) => ({
+        ...m,
+        amount: Number(m.amount || 0),
+      })),
     });
   } catch (err) {
     return NextResponse.json(
@@ -152,12 +268,17 @@ export async function POST(request: Request) {
   }
 
   try {
+    const sessionUser = await getSessionUser();
+    if (!sessionUser) return unauthorized();
+    const admin = isAdmin(sessionUser);
+
     const body = await request.json();
     const supabase = getAdminClient();
 
     // Limpeza total de dados operacionais (mantendo apenas configurações e Admin)
     if (body.action === 'clear_all_data') {
-      const seed = buildInitialSeed();
+      if (!admin) return forbidden();
+      await supabase.from('cash_movements').delete().neq('id', '__none__');
       await supabase.from('collection_logs').delete().neq('id', '__none__');
       await supabase.from('installments').delete().neq('id', '__none__');
       await supabase.from('service_orders').delete().neq('id', '__none__');
@@ -170,13 +291,6 @@ export async function POST(request: Request) {
       await supabase.from('customers').delete().neq('id', '__none__');
       await supabase.from('investments').delete().neq('id', '__none__');
 
-      if (body.resetUsersToAdminOnly) {
-        await supabase.from('app_users').delete().neq('id', '__none__');
-        await supabase
-          .from('app_users')
-          .upsert(seed.users.map((u) => serializeUserForDb(u)));
-      }
-
       return NextResponse.json({
         ok: true,
         message: 'Todos os dados de demonstração foram limpos do Supabase!',
@@ -185,6 +299,7 @@ export async function POST(request: Request) {
 
     // Exclusão de registro específico (unitário ou lista de IDs)
     if (body.action === 'delete_row') {
+      if (!admin) return forbidden();
       const { table, id, ids } = body;
       if (!table || !ALLOWED_TABLES.has(table) || (!id && !Array.isArray(ids))) {
         return NextResponse.json(
@@ -214,15 +329,21 @@ export async function POST(request: Request) {
 
     // Sincronização completa (backup de todas as 10 tabelas)
     if (body.action === 'sync_all') {
+      if (!admin) return forbidden();
       const { payload } = body;
       if (payload.settings) {
-        await supabase.from('store_settings').upsert(payload.settings);
+        await supabase
+          .from('store_settings')
+          .upsert(formatForTable('store_settings', payload.settings));
       }
       if (payload.users?.length) {
         await supabase
           .from('app_users')
           .upsert(
-            (payload.users as AppUser[]).map((u) => serializeUserForDb(u))
+            await serializeUsersWithPasswords(
+              supabase,
+              payload.users as AppUser[]
+            )
           );
       }
       if (payload.investments?.length) {
@@ -248,7 +369,9 @@ export async function POST(request: Request) {
           );
       }
       if (payload.installments?.length) {
-        await supabase.from('installments').upsert(payload.installments);
+        await supabase
+          .from('installments')
+          .upsert(formatForTable('installments', payload.installments));
       }
       if (payload.withdrawals?.length) {
         await supabase
@@ -267,6 +390,9 @@ export async function POST(request: Request) {
       if (payload.collectionLogs?.length) {
         await supabase.from('collection_logs').upsert(payload.collectionLogs);
       }
+      if (payload.cashMovements?.length) {
+        await supabase.from('cash_movements').upsert(payload.cashMovements);
+      }
 
       return NextResponse.json({
         ok: true,
@@ -283,24 +409,15 @@ export async function POST(request: Request) {
       );
     }
 
-    let formattedData = data;
-    if (table === 'app_users') {
-      formattedData = Array.isArray(data)
-        ? (data as AppUser[]).map((u) => serializeUserForDb(u))
-        : serializeUserForDb(data as AppUser);
-    } else if (table === 'inventory_items') {
-      formattedData = Array.isArray(data)
-        ? (data as InventoryItem[]).map((i) => serializeInventoryForDb(i))
-        : serializeInventoryForDb(data as InventoryItem);
-    } else if (table === 'service_orders') {
-      formattedData = Array.isArray(data)
-        ? (data as ServiceOrder[]).map((so) => serializeServiceOrderForDb(so))
-        : serializeServiceOrderForDb(data as ServiceOrder);
-    } else if (table === 'sales') {
-      formattedData = Array.isArray(data)
-        ? (data as Sale[]).map((s) => serializeSaleForDb(s))
-        : serializeSaleForDb(data as Sale);
-    }
+    if (ADMIN_ONLY_TABLES.has(table) && !admin) return forbidden();
+
+    const formattedData =
+      table === 'app_users'
+        ? await serializeUsersWithPasswords(
+            supabase,
+            Array.isArray(data) ? (data as AppUser[]) : [data as AppUser]
+          )
+        : formatForTable(table, data);
 
     const { error } = await supabase.from(table).upsert(formattedData);
     if (error) {
