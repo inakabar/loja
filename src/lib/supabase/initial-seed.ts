@@ -17,7 +17,11 @@ const INV_META_MARKER = ' ||META_INV:';
 const OS_META_MARKER = ' ||META_OS:';
 const SALE_META_MARKER = ' ||META_SALE:';
 
-export function serializeUserForDb(user: AppUser) {
+/**
+ * storedPassword = valor que vai para o banco (hash scrypt gerado no servidor).
+ * Quem chama é responsável por nunca gravar senha em texto puro.
+ */
+export function serializeUserForDb(user: AppUser, storedPassword: string) {
   const cleanInvs = (user.allowed_investment_ids || []).filter(
     (item) => !item.startsWith(USER_PREFIX) && !item.startsWith(PWD_PREFIX)
   );
@@ -25,7 +29,7 @@ export function serializeUserForDb(user: AppUser) {
     user.username?.trim() ||
     user.email?.split('@')[0]?.toLowerCase() ||
     'usuario';
-  const password = user.password || 'admin123';
+  const password = storedPassword;
 
   return {
     id: user.id,
@@ -64,9 +68,6 @@ export function deserializeUserFromDb(row: Record<string, unknown>): AppUser {
   const email = String(row.email || 'admin@loja.com');
   if (!username) {
     username = email.split('@')[0].toLowerCase();
-  }
-  if (!password) {
-    password = 'admin123';
   }
 
   const rawRoles: AppUser['roles'] = Array.isArray(row.roles)
@@ -186,10 +187,18 @@ export function serializeServiceOrderForDb(os: ServiceOrder) {
     device_password: os.device_password,
     entry_checklist: os.entry_checklist || [],
     used_parts: os.used_parts || [],
+    payments: os.payments || [],
+    is_warranty: Boolean(os.is_warranty),
+    warranty_origin: os.warranty_origin || '',
+    approval_status: os.approval_status || null,
+    approval_at: os.approval_at || null,
+    approval_note: os.approval_note || null,
   };
   const encodedDiag = `${cleanDiag}${OS_META_MARKER}${JSON.stringify(meta)}`;
 
   return {
+    // approval_token só é enviado quando existe (coluna criada na migração 2026-12-14)
+    ...(os.approval_token ? { approval_token: os.approval_token } : {}),
     id: os.id,
     code: os.code,
     order_type: os.order_type,
@@ -222,10 +231,22 @@ export function deserializeServiceOrderFromDb(
   let device_password: string | undefined;
   let entry_checklist: string | undefined;
   let used_parts: ServiceOrder['used_parts'] = [];
+  let payments: ServiceOrder['payments'] = [];
+  let is_warranty = false;
+  let warranty_origin: string | undefined;
+  let approval_status: ServiceOrder['approval_status'] = null;
+  let approval_at: string | null = null;
+  let approval_note: string | null = null;
 
   if (metaJson) {
     try {
       const parsed = JSON.parse(metaJson);
+      payments = Array.isArray(parsed.payments) ? parsed.payments : [];
+      is_warranty = Boolean(parsed.is_warranty);
+      warranty_origin = parsed.warranty_origin || undefined;
+      approval_status = parsed.approval_status || null;
+      approval_at = parsed.approval_at || null;
+      approval_note = parsed.approval_note || null;
       customer_cpf = parsed.customer_cpf;
       device_brand = parsed.device_brand;
       device_color = parsed.device_color;
@@ -263,7 +284,14 @@ export function deserializeServiceOrderFromDb(
     parts_cost: Number(row.parts_cost || 0),
     service_price: Number(row.service_price || 0),
     status: (row.status as ServiceOrder['status']) || 'em_bancada',
-    warranty_days: Number(row.warranty_days || 90),
+    warranty_days: Number(row.warranty_days ?? 90),
+    payments,
+    is_warranty,
+    warranty_origin,
+    approval_token: (row.approval_token as string | null) || null,
+    approval_status,
+    approval_at,
+    approval_note,
     created_at: String(row.created_at || new Date().toISOString()),
     completed_at: (row.completed_at as string | null) || null,
   };
@@ -271,8 +299,21 @@ export function deserializeServiceOrderFromDb(
 
 export function serializeSaleForDb(sale: Sale) {
   const cleanNotes = (sale.notes || '').split(SALE_META_MARKER)[0];
-  const encodedNotes = sale.payment_breakdown
-    ? `${cleanNotes}${SALE_META_MARKER}${JSON.stringify(sale.payment_breakdown)}`
+  const hasMeta =
+    sale.payment_breakdown ||
+    (sale.items && sale.items.length > 0) ||
+    (sale.returns && sale.returns.length > 0) ||
+    sale.down_payment_method;
+  // Formato v2: { v: 2, payment_breakdown, items, returns, down_payment_method }
+  // Formato antigo: o JSON era o próprio payment_breakdown
+  const encodedNotes = hasMeta
+    ? `${cleanNotes}${SALE_META_MARKER}${JSON.stringify({
+        v: 2,
+        payment_breakdown: sale.payment_breakdown || null,
+        items: sale.items || [],
+        returns: sale.returns || [],
+        down_payment_method: sale.down_payment_method || null,
+      })}`
     : cleanNotes || null;
 
   return {
@@ -307,10 +348,24 @@ export function deserializeSaleFromDb(row: Record<string, unknown>): Sale {
   const rawNotes = String(row.notes || '');
   const [cleanNotes, metaJson] = rawNotes.split(SALE_META_MARKER);
   let payment_breakdown: Sale['payment_breakdown'] = undefined;
+  let items: Sale['items'] = undefined;
+  let returns: Sale['returns'] = undefined;
+  let down_payment_method: Sale['down_payment_method'] = undefined;
 
   if (metaJson) {
     try {
-      payment_breakdown = JSON.parse(metaJson);
+      const parsed = JSON.parse(metaJson);
+      if (parsed && parsed.v === 2) {
+        payment_breakdown = parsed.payment_breakdown || undefined;
+        items =
+          Array.isArray(parsed.items) && parsed.items.length > 0
+            ? parsed.items
+            : undefined;
+        returns = Array.isArray(parsed.returns) ? parsed.returns : undefined;
+        down_payment_method = parsed.down_payment_method || undefined;
+      } else {
+        payment_breakdown = parsed;
+      }
     } catch {
       // ignore
     }
@@ -340,6 +395,9 @@ export function deserializeSaleFromDb(row: Record<string, unknown>): Sale {
     total_sale_final: Number(row.total_sale_final || 0),
     payment_type: (row.payment_type as Sale['payment_type']) || 'avista',
     payment_breakdown,
+    items,
+    returns,
+    down_payment_method,
     notes: cleanNotes || undefined,
     created_at: String(row.created_at || new Date().toISOString()),
   };

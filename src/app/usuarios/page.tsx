@@ -93,12 +93,12 @@ export default function UsuariosPage() {
     setEditName(u.name);
     setEditUsername(u.username || u.email.split('@')[0]);
     setEditEmail(u.email);
-    setEditPassword(u.password || 'admin123');
+    setEditPassword(''); // Em branco = mantém a senha atual
   };
 
   const handleSaveEditUser = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser || !editName.trim() || !editUsername.trim() || !editPassword.trim()) {
+    if (!editingUser || !editName.trim() || !editUsername.trim()) {
       return;
     }
     const cleanLogin = editUsername.trim().toLowerCase().replace(/\s+/g, '.');
@@ -106,7 +106,7 @@ export default function UsuariosPage() {
       name: editName.trim(),
       username: cleanLogin,
       email: editEmail.trim() || `${cleanLogin}@loja.com`,
-      password: editPassword.trim(),
+      ...(editPassword.trim() ? { password: editPassword.trim() } : {}),
     });
     setEditingUser(null);
   };
@@ -203,7 +203,9 @@ export default function UsuariosPage() {
                       </div>
                       <div className="flex items-center gap-1.5 mt-1">
                         <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[11px] text-slate-700">
-                          {pwdVisible ? u.password || 'admin123' : '••••••••'}
+                          {pwdVisible
+                            ? u.password || 'protegida (redefina em Editar)'
+                            : '••••••••'}
                         </code>
                         <button
                           type="button"
@@ -534,11 +536,11 @@ export default function UsuariosPage() {
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  Nova Senha
+                  Nova Senha (deixe em branco para manter a atual)
                 </label>
                 <input
                   type="text"
-                  required
+                  placeholder="••••••••"
                   value={editPassword}
                   onChange={(e) => setEditPassword(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"

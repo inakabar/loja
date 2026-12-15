@@ -22,6 +22,9 @@ import {
   EyeOff,
   UserCheck,
   Calculator,
+  Wallet,
+  AlertTriangle,
+  Receipt,
 } from 'lucide-react';
 import { StoreProvider, useStore } from '@/lib/context/StoreContext';
 import { calculateInstallmentLateFees } from '@/lib/calculators/crediario';
@@ -68,9 +71,21 @@ const navItems: NavItem[] = [
     requiredRoles: ['admin', 'cobranca'],
   },
   {
+    href: '/caixa',
+    label: 'Caixa',
+    icon: Wallet,
+    requiredRoles: ['admin', 'venda_loja', 'venda_investimento', 'manutencao'],
+  },
+  {
     href: '/estoque',
-    label: 'Estoque Geral',
+    label: 'Estoque & Compras',
     icon: Package,
+    requiredRoles: ['admin', 'venda_loja', 'venda_investimento', 'manutencao'],
+  },
+  {
+    href: '/compras',
+    label: 'Compras & Contas a Pagar',
+    icon: Receipt,
     requiredRoles: ['admin', 'venda_loja', 'venda_investimento', 'manutencao'],
   },
   {
@@ -106,10 +121,15 @@ function LoginScreen() {
   const [showPwd, setShowPwd] = useState(false);
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError('');
-    const res = login(identifier, password);
+    setSubmitting(true);
+    const res = await login(identifier, password);
+    setSubmitting(false);
     if (!res.ok) {
       setError(res.error || 'Falha ao autenticar.');
     }
@@ -200,10 +220,11 @@ function LoginScreen() {
 
           <button
             type="submit"
-            className="w-full py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+            disabled={submitting}
+            className="w-full py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
           >
             <Lock className="w-3.5 h-3.5" />
-            <span>Entrar no Sistema</span>
+            <span>{submitting ? 'Entrando...' : 'Entrar no Sistema'}</span>
           </button>
         </form>
       </div>
@@ -224,6 +245,9 @@ function ShellInner({ children }: { children: React.ReactNode }) {
     logout,
     hasRole,
     canAccessInvestment,
+    schemaOutdated,
+    syncError,
+    clearSyncError,
   } = useStore();
 
   if (!isHydrated) {
@@ -433,6 +457,37 @@ function ShellInner({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
+        {schemaOutdated && (
+          <div className="bg-rose-600 text-white text-xs font-semibold px-4 py-2 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              O banco de dados está desatualizado. Rode a migração{' '}
+              <code className="font-mono">
+                supabase/migrations/20261214000000_caixa_aprovacao_seguranca.sql
+              </code>{' '}
+              no Supabase. Até lá, caixa, pagamento de parcelas e aprovação de
+              orçamento podem não ser gravados.
+            </span>
+          </div>
+        )}
+        {syncError && (
+          <div className="bg-amber-100 border-b border-amber-300 text-amber-950 text-xs font-semibold px-4 py-2 flex items-start justify-between gap-3">
+            <span className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                A última alteração NÃO foi gravada no banco ({syncError}).
+                Recarregue a página e confira antes de continuar.
+              </span>
+            </span>
+            <button
+              onClick={clearSyncError}
+              className="shrink-0 underline cursor-pointer"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 p-4 sm:p-5 max-w-[1400px] w-full mx-auto">
           {isRouteAllowed ? (
             children
@@ -464,6 +519,11 @@ function ShellInner({ children }: { children: React.ReactNode }) {
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  // Páginas públicas (link de aprovação de orçamento enviado ao cliente): sem login e sem dados da loja
+  if (pathname?.startsWith('/orcamento/')) {
+    return <>{children}</>;
+  }
   return (
     <StoreProvider>
       <ShellInner>{children}</ShellInner>

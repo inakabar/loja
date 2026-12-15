@@ -10,6 +10,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { useStore } from '@/lib/context/StoreContext';
+import { ProductTypesEditor } from '@/components/settings/ProductTypesEditor';
 
 export default function ConfiguracoesPage() {
   const {
@@ -175,11 +176,17 @@ export default function ConfiguracoesPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={resetDemoData}
+              onClick={() => {
+                // Apaga TODOS os dados operacionais do banco: exige confirmação digitada
+                const typed = window.prompt(
+                  'Isto APAGA todas as vendas, estoque, clientes, OS, parcelas e caixa. Não tem como desfazer.\n\nDigite APAGAR para confirmar:'
+                );
+                if (typed === 'APAGAR') resetDemoData();
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 font-semibold cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Restaurar Dados Iniciais</span>
+              <span>Apagar Todos os Dados</span>
             </button>
 
             <button
@@ -216,6 +223,8 @@ export default function ConfiguracoesPage() {
         )}
       </form>
 
+      <ProductTypesEditor />
+
       <div className="bg-slate-900 text-slate-100 rounded-xl border border-slate-800 p-5 space-y-2.5 text-xs">
         <div className="flex items-center gap-2">
           <Cloud className="w-4 h-4 text-cyan-400" />
@@ -229,9 +238,12 @@ export default function ConfiguracoesPage() {
           </h3>
         </div>
         <p className="text-slate-400">
-          O SQL completo com as 10 tabelas (incluindo <code className="text-emerald-300">app_users</code> e <code className="text-emerald-300">investment_withdrawals</code>) está em{' '}
-          <code className="text-amber-300">
-            supabase/migrations/20261031000000_initial_schema.sql
+          O SQL das tabelas está em{' '}
+          <code className="text-amber-300">supabase/migrations/</code>: rode
+          primeiro <code className="text-emerald-300">20261031000000_initial_schema.sql</code>{' '}
+          e depois{' '}
+          <code className="text-emerald-300">
+            20261214000000_caixa_aprovacao_seguranca.sql
           </code>
           .
         </p>

@@ -3,21 +3,36 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import {
   AppUser,
+  CashMovement,
+  CashMovementKind,
   CollectionLog,
   Customer,
   Installment,
   InventoryItem,
   Investment,
   InvestmentWithdrawal,
+  PaymentMethod,
+  PaymentRecord,
+  PurchaseHistoryEntry,
   Sale,
+  SaleItem,
   SalePaymentBreakdown,
+  SaleReturn,
   ServiceOrder,
+  ServiceOrderPartUsage,
   StoreSettings,
   UserRole,
   WithdrawalReasonType,
 } from '@/types/domain';
 import { buildInitialSeed } from '@/lib/supabase/initial-seed';
 import { formatCPF, isValidCPF } from '@/lib/calculators/spintax-whatsapp';
+import {
+  getSaleItems,
+  purchaseTotal,
+  purchaseUnitCostWithExtra,
+  unitCostOf,
+  weightedAverageCost,
+} from '@/lib/calculators/caixa';
 
 const STORAGE_KEY = 'primecell_erp_clean_v1';
 const AUTH_SESSION_KEY = 'primecell_auth_session_v1';
@@ -32,32 +47,101 @@ function getTodayStr(): string {
   return new Date().toISOString().split('T')[0];
 }
 
-async function persistTableToApi(table: string, data: unknown) {
+// Avisos de falha de gravação: a tela mostra um alerta em vez de fingir que salvou.
+let reportSyncError: (message: string) => void = () => {};
+let reportUnauthorized: () => void = () => {};
+
+async function postToStoreApi(body: unknown, context: string) {
   try {
-    await fetch('/api/store', {
+    const res = await fetch('/api/store', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ table, data }),
+      body: JSON.stringify(body),
     });
+    if (res.ok) return;
+    // Sem Supabase configurado o sistema roda só com o cache local deste navegador
+    if (res.status === 400) return;
+    if (res.status === 401) {
+      reportUnauthorized();
+      return;
+    }
+    let detail = '';
+    try {
+      detail = (await res.json()).error || '';
+    } catch {
+      // ignore
+    }
+    reportSyncError(`${context}: ${detail || `erro ${res.status}`}`);
   } catch (err) {
-    console.error(`Erro ao sincronizar tabela ${table}:`, err);
+    console.error(context, err);
+    reportSyncError(`${context}: sem conexão com o servidor`);
   }
 }
 
-async function deleteRowFromApi(table: string, idOrIds: string | string[]) {
-  try {
-    await fetch('/api/store', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        Array.isArray(idOrIds)
-          ? { action: 'delete_row', table, ids: idOrIds }
-          : { action: 'delete_row', table, id: idOrIds }
-      ),
-    });
-  } catch (err) {
-    console.error(`Erro ao excluir registro da tabela ${table}:`, err);
+function persistTableToApi(table: string, data: unknown) {
+  return postToStoreApi({ table, data }, `Falha ao gravar em ${table}`);
+}
+
+function deleteRowFromApi(table: string, idOrIds: string | string[]) {
+  return postToStoreApi(
+    Array.isArray(idOrIds)
+      ? { action: 'delete_row', table, ids: idOrIds }
+      : { action: 'delete_row', table, id: idOrIds },
+    `Falha ao excluir de ${table}`
+  );
+}
+
+function newId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function newApprovalToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Próximo código sequencial (VEN-101, OS-0012...) sem repetir após exclusões
+function nextCode(existing: string[], prefix: string, start: number, pad = 0) {
+  const max = existing.reduce((acc, code) => {
+    const m = code.match(/(\d+)\s*$/);
+    return m ? Math.max(acc, Number(m[1])) : acc;
+  }, start - 1);
+  return `${prefix}${String(max + 1).padStart(pad, '0')}`;
+}
+
+function buildPaymentRecord(
+  amount: number,
+  method: PaymentMethod,
+  userName: string
+): PaymentRecord {
+  return {
+    id: newId('pay'),
+    amount: Number(amount.toFixed(2)),
+    method,
+    at: new Date().toISOString(),
+    user_name: userName,
+  };
+}
+
+// Peças que saem do estoque da loja (as compradas sob encomenda já nascem com o saldo descontado)
+function stockPartQuantities(parts: ServiceOrderPartUsage[] = []) {
+  const map = new Map<string, number>();
+  for (const p of parts) {
+    if (!p.inventory_item_id || p.need_to_buy) continue;
+    map.set(
+      p.inventory_item_id,
+      (map.get(p.inventory_item_id) || 0) + (Number(p.quantity) || 1)
+    );
   }
+  return map;
+}
+
+function sumPartsCost(parts: ServiceOrderPartUsage[] = []) {
+  return parts.reduce(
+    (acc, p) => acc + (Number(p.unit_cost) || 0) * (Number(p.quantity) || 1),
+    0
+  );
 }
 
 export interface CreateCrediarioSaleInput {
@@ -85,6 +169,8 @@ export interface CreateCrediarioSaleInput {
   suggestedInstallmentValue: number;
   finalInstallmentValue: number;
   firstDueDate: string;
+  downPaymentMethod?: PaymentMethod;
+  warrantyDays?: number;
   notes?: string;
 }
 
@@ -93,6 +179,8 @@ export interface CreateMultiItemSaleInput {
   items: Array<{
     itemId: string;
     quantity: number;
+    isGift?: boolean; // Brinde: baixa o estoque, preço zero
+    warrantyDays?: number;
   }>;
   discount: number;
   discountReason?: string;
@@ -127,14 +215,21 @@ interface StoreContextType {
   isHydrated: boolean;
   supabaseConnected: boolean;
   isAuthenticated: boolean;
+  schemaOutdated: boolean;
+  syncError: string | null;
+  clearSyncError: () => void;
+  refreshData: () => Promise<void>;
   settings: StoreSettings;
   users: AppUser[];
   currentUser: AppUser;
   setCurrentUserId: (userId: string) => void;
-  login: (identifier: string, password: string) => {
+  login: (
+    identifier: string,
+    password: string
+  ) => Promise<{
     ok: boolean;
     error?: string;
-  };
+  }>;
   logout: () => void;
   hasRole: (role: UserRole) => boolean;
   canAccessInvestment: (investmentId: string) => boolean;
@@ -147,6 +242,7 @@ interface StoreContextType {
   installments: Installment[];
   serviceOrders: ServiceOrder[];
   collectionLogs: CollectionLog[];
+  cashMovements: CashMovement[];
   updateSettings: (partial: Partial<StoreSettings>) => void;
   addUser: (input: {
     name: string;
@@ -202,6 +298,11 @@ interface StoreContextType {
   addInventoryItem: (
     input: Omit<InventoryItem, 'id' | 'created_at' | 'generation'> & {
       repair_cost?: number;
+      initialPurchase?: {
+        supplier_name?: string;
+        payment_method: PaymentMethod | 'a_prazo';
+        due_date?: string | null;
+      };
     }
   ) => void;
   updateInventoryItem: (
@@ -216,9 +317,18 @@ interface StoreContextType {
       unit_cost: number;
       extra_cost?: number;
       supplier_or_notes?: string;
+      supplier_name?: string;
       suggested_price?: number;
+      payment_method: PaymentMethod | 'a_prazo';
+      due_date?: string | null;
     }
   ) => void;
+  payPurchase: (input: {
+    itemId: string;
+    purchaseId: string;
+    amount: number;
+    method: PaymentMethod;
+  }) => void;
   updatePurchaseInInventoryItem: (
     itemId: string,
     purchaseId: string,
@@ -246,12 +356,21 @@ interface StoreContextType {
     amountPaidNow: number;
     paymentMethodLabel: string;
   }) => void;
+  registerSaleReturn: (input: {
+    saleId: string;
+    lines: Array<{ saleItemId: string; quantity: number }>;
+    restock: boolean;
+    refundAmount: number;
+    refundMethod: PaymentMethod | 'sem_reembolso';
+    reason: string;
+  }) => void;
   payInstallment: (input: {
     installmentId: string;
     paidAmount: number;
     lateFeeApplied: number;
     interestApplied: number;
     discountApplied?: number;
+    paidMethod?: PaymentMethod;
   }) => void;
   markInstallmentLoss: (installmentId: string) => void;
   updateInstallment: (
@@ -266,11 +385,26 @@ interface StoreContextType {
     id: string,
     partial: Partial<Omit<ServiceOrder, 'id' | 'code' | 'created_at'>>
   ) => void;
-  deleteServiceOrder: (id: string) => void;
+  deleteServiceOrder: (id: string, options?: { restoreParts?: boolean }) => void;
   updateServiceOrderStatus: (
     id: string,
     status: ServiceOrder['status']
   ) => void;
+  receiveServiceOrderPayment: (input: {
+    serviceOrderId: string;
+    amount: number;
+    method: PaymentMethod;
+  }) => void;
+  /** Gera (ou reutiliza) o link público para o cliente aprovar o orçamento. Devolve o token. */
+  requestServiceOrderApproval: (serviceOrderId: string) => string | null;
+  addCashMovement: (input: {
+    kind: CashMovementKind;
+    direction: 'in' | 'out';
+    method: PaymentMethod;
+    amount: number;
+    description: string;
+  }) => void;
+  deleteCashMovement: (id: string) => void;
   confirmServiceOrderPartPurchase: (input: {
     serviceOrderId: string;
     partUsageId: string;
@@ -278,6 +412,8 @@ interface StoreContextType {
     quantityBought?: number;
     suggestedResalePrice?: number;
     supplierNotes?: string;
+    paymentMethod?: PaymentMethod | 'a_prazo';
+    dueDate?: string | null;
   }) => void;
   recordCollectionSent: (input: {
     installmentId: string;
@@ -310,9 +446,36 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [installments, setInstallments] = useState<Installment[]>([]);
   const [serviceOrders, setServiceOrders] = useState<ServiceOrder[]>([]);
   const [collectionLogs, setCollectionLogs] = useState<CollectionLog[]>([]);
+  const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
+  const [schemaOutdated, setSchemaOutdated] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const clearOperationalState = () => {
+    setInvestments([]);
+    setWithdrawals([]);
+    setCustomers([]);
+    setInventory([]);
+    setSales([]);
+    setInstallments([]);
+    setServiceOrders([]);
+    setCollectionLogs([]);
+    setCashMovements([]);
+  };
 
   useEffect(() => {
-    async function loadData() {
+    reportSyncError = (message) => setSyncError(message);
+    reportUnauthorized = () => {
+      setIsAuthenticated(false);
+      clearOperationalState();
+    };
+    return () => {
+      reportSyncError = () => {};
+      reportUnauthorized = () => {};
+    };
+  }, []);
+
+  const loadData = async () => {
+    {
       // Limpa chaves antigas de demonstração
       try {
         localStorage.removeItem('istore_erp_state_v2');
@@ -323,7 +486,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let loadedUsers: AppUser[] = seed.users;
 
       try {
-        const res = await fetch('/api/store');
+        const res = await fetch('/api/store', { cache: 'no-store' });
+        if (res.status === 401) {
+          // Banco conectado, mas sem sessão: nenhum dado é carregado até o login
+          const data = await res.json().catch(() => ({}));
+          setSupabaseConnected(true);
+          if (data.storeName) {
+            setSettings((prev) => ({ ...prev, store_name: data.storeName }));
+          }
+          setIsAuthenticated(false);
+          clearOperationalState();
+          try {
+            localStorage.removeItem(STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          setIsHydrated(true);
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (data.connected) {
@@ -341,21 +521,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             setInstallments(data.installments || []);
             setServiceOrders(data.serviceOrders || []);
             setCollectionLogs(data.collectionLogs || []);
+            setCashMovements(data.cashMovements || []);
+            setSchemaOutdated(Boolean(data.schemaOutdated));
 
-            // Restaura sessão autenticada se válida
-            try {
-              const savedAuthUserId = localStorage.getItem(AUTH_SESSION_KEY);
-              if (savedAuthUserId) {
-                const found = loadedUsers.find(
-                  (u) => u.id === savedAuthUserId && u.active !== false
-                );
-                if (found) {
-                  setCurrentUserId(found.id);
-                  setIsAuthenticated(true);
-                }
-              }
-            } catch {
-              // ignore
+            // A sessão é validada no servidor (cookie httpOnly)
+            const sessionUser = loadedUsers.find(
+              (u) => u.id === data.currentUserId
+            );
+            if (sessionUser) {
+              setCurrentUserId(sessionUser.id);
+              setIsAuthenticated(true);
+            } else {
+              setIsAuthenticated(false);
             }
 
             setIsHydrated(true);
@@ -383,6 +560,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           if (parsed.installments) setInstallments(parsed.installments);
           if (parsed.serviceOrders) setServiceOrders(parsed.serviceOrders);
           if (parsed.collectionLogs) setCollectionLogs(parsed.collectionLogs);
+          if (parsed.cashMovements) setCashMovements(parsed.cashMovements);
         }
 
         const savedAuthUserId = localStorage.getItem(AUTH_SESSION_KEY);
@@ -401,7 +579,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setIsHydrated(true);
       }
     }
+  };
 
+  useEffect(() => {
+    // Carga inicial dos dados (busca no servidor e só então atualiza o estado)
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -423,6 +605,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           installments,
           serviceOrders,
           collectionLogs,
+          cashMovements,
         })
       );
     } catch (e) {
@@ -441,15 +624,36 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     installments,
     serviceOrders,
     collectionLogs,
+    cashMovements,
   ]);
 
   const currentUser =
     users.find((u) => u.id === currentUserId) || users[0] || seed.users[0];
 
-  const login = (
+  const login = async (
     identifier: string,
     password: string
-  ): { ok: boolean; error?: string } => {
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (supabaseConnected) {
+      // Com banco conectado a senha é conferida no servidor
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          return { ok: false, error: data.error || 'Falha ao autenticar.' };
+        }
+        await loadData();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Sem conexão com o servidor.' };
+      }
+    }
+
+    // Modo local (sem Supabase configurado): dados só neste navegador
     const cleanId = identifier.trim().toLowerCase();
     const target = users.find(
       (u) =>
@@ -488,6 +692,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem(AUTH_SESSION_KEY);
     } catch {
       // ignore
+    }
+    if (supabaseConnected) {
+      clearOperationalState();
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     }
   };
 
@@ -535,8 +748,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       active: true,
       created_at: new Date().toISOString(),
     };
-    setUsers((prev) => [...prev, newUser]);
     persistTableToApi('app_users', newUser);
+    if (supabaseConnected) {
+      const { password: _pwd, ...withoutPwd } = newUser;
+      void _pwd;
+      setUsers((prev) => [...prev, withoutPwd]);
+    } else {
+      setUsers((prev) => [...prev, newUser]);
+    }
 
     setInvestments((prev) =>
       prev.map((inv) => {
@@ -559,7 +778,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         if (u.id !== userId) return u;
         const updated = { ...u, ...partial };
         persistTableToApi('app_users', updated);
-        return updated;
+        if (!supabaseConnected) return updated;
+        // Conectado: a senha vai só para o servidor (hash); não fica no navegador
+        const { password: _pwd, ...withoutPwd } = updated;
+        void _pwd;
+        return withoutPwd;
       })
     );
   };
@@ -567,15 +790,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const deleteUser: StoreContextType['deleteUser'] = (userId) => {
     if (userId === currentUser.id) return;
     setUsers((prev) => prev.filter((u) => u.id !== userId));
-    fetch('/api/store', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'delete_row',
-        table: 'app_users',
-        id: userId,
-      }),
-    }).catch((err) => console.error('Erro ao excluir usuário:', err));
+    deleteRowFromApi('app_users', userId);
   };
 
   const toggleUserAccessOnInvestment = (
@@ -865,28 +1080,49 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const addInventoryItem: StoreContextType['addInventoryItem'] = (input) => {
+    const { initialPurchase, ...itemInput } = input;
     const nowIso = new Date().toISOString();
-    const initialQty = Math.max(1, Number(input.quantity) || 1);
-    const initialUnitCost = Number(input.purchase_cost) || 0;
-    const initialExtraCost = Number(input.repair_cost) || 0;
+    const initialQty = Math.max(1, Number(itemInput.quantity) || 1);
+    const initialUnitCost = Number(itemInput.purchase_cost) || 0;
+    const initialExtraCost = Number(itemInput.repair_cost) || 0;
+
+    const firstEntry: PurchaseHistoryEntry = {
+      id: newId('ph'),
+      date: nowIso,
+      quantity: initialQty,
+      unit_cost: initialUnitCost,
+      extra_cost: initialExtraCost,
+      supplier_or_notes: itemInput.notes || 'Cadastro inicial do produto',
+      supplier_name: initialPurchase?.supplier_name || undefined,
+      payment_method: initialPurchase?.payment_method,
+      due_date:
+        initialPurchase?.payment_method === 'a_prazo'
+          ? initialPurchase.due_date || null
+          : null,
+    };
+    if (
+      initialPurchase &&
+      initialPurchase.payment_method !== 'a_prazo' &&
+      purchaseTotal(firstEntry) > 0
+    ) {
+      firstEntry.payments = [
+        buildPaymentRecord(
+          purchaseTotal(firstEntry),
+          initialPurchase.payment_method,
+          currentUser.name
+        ),
+      ];
+    }
+
     const newItem: InventoryItem = {
-      ...input,
-      id: `item-${Date.now()}`,
+      ...itemInput,
+      id: newId('item'),
       generation: 1,
       repair_cost: initialExtraCost,
       purchase_history:
-        input.purchase_history && input.purchase_history.length > 0
-          ? input.purchase_history
-          : [
-              {
-                id: `ph-${Date.now()}`,
-                date: nowIso,
-                quantity: initialQty,
-                unit_cost: initialUnitCost,
-                extra_cost: initialExtraCost,
-                supplier_or_notes: input.notes || 'Cadastro inicial do produto',
-              },
-            ],
+        itemInput.purchase_history && itemInput.purchase_history.length > 0
+          ? itemInput.purchase_history
+          : [firstEntry],
       created_at: nowIso,
     };
     setInventory((prev) => [newItem, ...prev]);
@@ -914,33 +1150,50 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const unitCost = Number(entry.unit_cost) || 0;
       const extraCost = Number(entry.extra_cost) || 0;
 
+      const newEntry: PurchaseHistoryEntry = {
+        id: newId('ph'),
+        date: nowIso,
+        quantity: addedQty,
+        unit_cost: unitCost,
+        extra_cost: extraCost,
+        supplier_or_notes:
+          entry.supplier_or_notes || 'Reposição / Nova compra de estoque',
+        supplier_name: entry.supplier_name || undefined,
+        payment_method: entry.payment_method,
+        due_date: entry.payment_method === 'a_prazo' ? entry.due_date || null : null,
+        cost_folded: true,
+      };
+      // Compra paga na hora já sai do caixa; a prazo fica em Contas a Pagar
+      if (entry.payment_method !== 'a_prazo' && purchaseTotal(newEntry) > 0) {
+        newEntry.payments = [
+          buildPaymentRecord(
+            purchaseTotal(newEntry),
+            entry.payment_method,
+            currentUser.name
+          ),
+        ];
+      }
+
       setInventory((prev) =>
         prev.map((item) => {
           if (item.id !== itemId) return item;
           const prevQty = Math.max(0, Number(item.quantity) || 0);
-          const newTotalQty = prevQty + addedQty;
-          const prevHistory = item.purchase_history || [];
-          const newEntry = {
-            id: `ph-${Date.now()}`,
-            date: nowIso,
-            quantity: addedQty,
-            unit_cost: unitCost,
-            extra_cost: extraCost,
-            supplier_or_notes:
-              entry.supplier_or_notes || 'Reposição / Nova compra de estoque',
-          };
-
           const updated: InventoryItem = {
             ...item,
-            quantity: newTotalQty,
-            purchase_cost: unitCost > 0 ? unitCost : item.purchase_cost,
-            repair_cost: (item.repair_cost || 0) + extraCost,
+            quantity: prevQty + addedQty,
+            // O custo pertence à compra: o item guarda o custo médio do saldo
+            purchase_cost: weightedAverageCost(
+              prevQty,
+              Number(item.purchase_cost) || 0,
+              addedQty,
+              purchaseUnitCostWithExtra(newEntry)
+            ),
             suggested_price:
               entry.suggested_price && entry.suggested_price > 0
                 ? Number(entry.suggested_price)
                 : item.suggested_price,
             status: 'in_stock',
-            purchase_history: [newEntry, ...prevHistory],
+            purchase_history: [newEntry, ...(item.purchase_history || [])],
           };
           persistTableToApi('inventory_items', updated);
           return updated;
@@ -948,11 +1201,62 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       );
     };
 
+  const payPurchase: StoreContextType['payPurchase'] = ({
+    itemId,
+    purchaseId,
+    amount,
+    method,
+  }) => {
+    const value = Math.max(0, Number(amount) || 0);
+    if (value <= 0) return;
+    setInventory((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        const updated: InventoryItem = {
+          ...item,
+          purchase_history: (item.purchase_history || []).map((ph) =>
+            ph.id === purchaseId
+              ? {
+                  ...ph,
+                  payments: [
+                    ...(ph.payments || []),
+                    buildPaymentRecord(value, method, currentUser.name),
+                  ],
+                }
+              : ph
+          ),
+        };
+        persistTableToApi('inventory_items', updated);
+        return updated;
+      })
+    );
+  };
+
   const deleteInventoryItem: StoreContextType['deleteInventoryItem'] = (
     itemId
   ) => {
     setInventory((prev) => prev.filter((item) => item.id !== itemId));
     deleteRowFromApi('inventory_items', itemId);
+  };
+
+  // Custo médio ponderado pelas compras que restaram no histórico
+  const averageCostFromHistory = (
+    history: PurchaseHistoryEntry[],
+    fallback: number
+  ): number => {
+    const totalQty = history.reduce(
+      (acc, p) => acc + (Number(p.quantity) || 0),
+      0
+    );
+    if (totalQty <= 0) return fallback;
+    const totalCost = history.reduce(
+      (acc, p) =>
+        acc +
+        (Number(p.quantity) || 0) *
+          (p.cost_folded ? purchaseUnitCostWithExtra(p) : Number(p.unit_cost) || 0),
+      0
+    );
+    return Number((totalCost / totalQty).toFixed(2));
   };
 
   const updatePurchaseInInventoryItem: StoreContextType['updatePurchaseInInventoryItem'] =
@@ -970,27 +1274,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const newExtraCost = Math.max(0, Number(partial.extra_cost) || 0);
           const extraDiff = newExtraCost - (Number(oldEntry.extra_cost) || 0);
 
-          const updatedHistory = prevHistory.map((p) =>
-            p.id === purchaseId
-              ? {
-                  ...p,
-                  quantity: newQty,
-                  unit_cost: newUnitCost,
-                  extra_cost: newExtraCost,
-                  supplier_or_notes:
-                    partial.supplier_or_notes !== undefined
-                      ? partial.supplier_or_notes
-                      : p.supplier_or_notes,
-                }
-              : p
-          );
+          const updatedHistory = prevHistory.map((p) => {
+            if (p.id !== purchaseId) return p;
+            const next: PurchaseHistoryEntry = {
+              ...p,
+              quantity: newQty,
+              unit_cost: newUnitCost,
+              extra_cost: newExtraCost,
+              supplier_or_notes:
+                partial.supplier_or_notes !== undefined
+                  ? partial.supplier_or_notes
+                  : p.supplier_or_notes,
+            };
+            // Compra paga à vista em um único pagamento: o valor pago acompanha a correção
+            if (
+              next.payment_method &&
+              next.payment_method !== 'a_prazo' &&
+              next.payments?.length === 1
+            ) {
+              next.payments = [
+                { ...next.payments[0], amount: purchaseTotal(next) },
+              ];
+            }
+            return next;
+          });
 
           const nextItemQty = Math.max(0, (item.quantity || 0) + qtyDiff);
+          const folded = Boolean(oldEntry.cost_folded);
           const updated: InventoryItem = {
             ...item,
             quantity: nextItemQty,
-            purchase_cost: newUnitCost > 0 ? newUnitCost : item.purchase_cost,
-            repair_cost: Math.max(0, (item.repair_cost || 0) + extraDiff),
+            purchase_cost: averageCostFromHistory(
+              updatedHistory,
+              newUnitCost > 0 ? newUnitCost : item.purchase_cost
+            ),
+            // Compras antigas somavam o extra em repair_cost; as novas rateiam no custo médio
+            repair_cost: folded
+              ? item.repair_cost
+              : Math.max(0, (item.repair_cost || 0) + extraDiff),
             status: nextItemQty > 0 ? 'in_stock' : item.status,
             purchase_history: updatedHistory,
           };
@@ -1016,16 +1337,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 (item.quantity || 0) - (Number(oldEntry.quantity) || 0)
               )
             : item.quantity;
-          const nextRepairCost = deductFromStock
-            ? Math.max(
-                0,
-                (item.repair_cost || 0) - (Number(oldEntry.extra_cost) || 0)
-              )
-            : item.repair_cost;
+          const nextRepairCost =
+            deductFromStock && !oldEntry.cost_folded
+              ? Math.max(
+                  0,
+                  (item.repair_cost || 0) - (Number(oldEntry.extra_cost) || 0)
+                )
+              : item.repair_cost;
 
           const updated: InventoryItem = {
             ...item,
             quantity: nextQty,
+            purchase_cost: averageCostFromHistory(
+              updatedHistory,
+              item.purchase_cost
+            ),
             repair_cost: nextRepairCost,
             purchase_history: updatedHistory,
           };
@@ -1060,7 +1386,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const customerPhoneVal = customer ? customer.phone_whatsapp : '-';
 
     const saleId = `sale-${Date.now()}`;
-    const saleCode = `VEN-${101 + sales.length}`;
+    const saleCode = nextCode(
+      sales.map((x) => x.code),
+      'VEN-',
+      101
+    );
     const investmentId = soldItem.investment_id;
     const parentGeneration = soldItem.generation || 1;
 
@@ -1119,7 +1449,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (input.tradeInNeedsRepair) {
         const internalOs: ServiceOrder = {
           id: `os-int-${Date.now()}`,
-          code: `OS-00${serviceOrders.length + 1}`,
+          code: nextCode(
+            serviceOrders.map((x) => x.code),
+            'OS-',
+            1,
+            3
+          ),
           order_type: 'internal_stock',
           customer_id: null,
           customer_name: `Estoque Interno (Troca ${saleCode})`,
@@ -1201,6 +1536,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       total_financed_with_interest: totalFinancedWithInterest,
       total_sale_final: totalSaleFinal,
       payment_type: input.paymentType,
+      items: [
+        {
+          id: newId('si'),
+          inventory_item_id: soldItem.id,
+          name: `${soldItem.brand} ${soldItem.model}`,
+          category: soldItem.category,
+          quantity: qtySold,
+          unit_price: Number((input.salePrice / qtySold).toFixed(2)),
+          unit_cost: unitCostOf(soldItem),
+          is_gift: false,
+          warranty_days: Math.max(0, Number(input.warrantyDays) || 0),
+          returned_quantity: 0,
+        },
+      ],
+      down_payment_method:
+        effectiveCashPaid > 0 ? input.downPaymentMethod : undefined,
       notes: input.notes,
       created_at: new Date().toISOString(),
     };
@@ -1273,18 +1624,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         1,
         Math.min(invItem.quantity || 1, Number(cartRow.quantity) || 1)
       );
-      return { invItem, qty };
+      return {
+        invItem,
+        qty,
+        isGift: Boolean(cartRow.isGift),
+        warrantyDays: Math.max(0, Number(cartRow.warrantyDays) || 0),
+      };
     });
 
     const primaryItem = resolvedItems[0].invItem;
     const investmentId = primaryItem.investment_id;
     const saleId = `sale-${Date.now()}`;
-    const saleCode = `VEN-${101 + sales.length}`;
+    const saleCode = nextCode(
+      sales.map((x) => x.code),
+      'VEN-',
+      101
+    );
 
     // Calcula valor bruto tabelado pelo estoque
+    // Brinde não entra no valor da venda (só baixa o estoque e registra o custo)
     const grossSalePrice = resolvedItems.reduce(
-      (acc, { invItem, qty }) => acc + Number(invItem.suggested_price || 0) * qty,
+      (acc, { invItem, qty, isGift }) =>
+        acc + (isGift ? 0 : Number(invItem.suggested_price || 0) * qty),
       0
+    );
+
+    const saleItems: SaleItem[] = resolvedItems.map(
+      ({ invItem, qty, isGift, warrantyDays }, idx) => ({
+        id: `${newId('si')}-${idx}`,
+        inventory_item_id: invItem.id,
+        name: `${invItem.brand} ${invItem.model}`,
+        category: invItem.category,
+        quantity: qty,
+        unit_price: isGift ? 0 : Number(invItem.suggested_price || 0),
+        unit_cost: unitCostOf(invItem),
+        is_gift: isGift,
+        warranty_days: warrantyDays,
+        returned_quantity: 0,
+      })
     );
 
     const updatedInventoryItems: InventoryItem[] = resolvedItems.map(
@@ -1352,7 +1729,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (input.tradeInNeedsRepair) {
         const internalOs: ServiceOrder = {
           id: `os-int-${Date.now()}`,
-          code: `OS-00${serviceOrders.length + 1}`,
+          code: nextCode(
+            serviceOrders.map((x) => x.code),
+            'OS-',
+            1,
+            3
+          ),
           order_type: 'internal_stock',
           customer_id: null,
           customer_name: `Estoque Interno (Troca ${saleCode})`,
@@ -1419,11 +1801,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     );
 
     const summarySoldName = resolvedItems
-      .map(({ invItem, qty }) =>
-        qty > 1
-          ? `${qty}x ${invItem.brand} ${invItem.model}`
-          : `${invItem.brand} ${invItem.model}`
-      )
+      .map(({ invItem, qty, isGift }) => {
+        const base =
+          qty > 1
+            ? `${qty}x ${invItem.brand} ${invItem.model}`
+            : `${invItem.brand} ${invItem.model}`;
+        return isGift ? `${base} (brinde)` : base;
+      })
       .join(' + ');
 
     const combinedNotes = [
@@ -1464,6 +1848,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             original_pending_amount: pendingAmount,
           }
         : undefined,
+      items: saleItems,
       notes: combinedNotes || undefined,
       created_at: new Date().toISOString(),
     };
@@ -1518,8 +1903,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         deleteRowFromApi('inventory_items', tradeInId);
       }
 
-      const qtyMatch = targetSale.sold_item_name.match(/^(\d+)x\s/);
-      const qtyToRestore = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 1;
+      // Devolve ao estoque todos os itens da venda (menos o que já voltou por devolução)
+      const restoreById = new Map<string, number>();
+      for (const it of getSaleItems(targetSale, inventory)) {
+        if (!it.inventory_item_id) continue;
+        const qty = Math.max(0, it.quantity - (it.returned_quantity || 0));
+        if (qty <= 0) continue;
+        restoreById.set(
+          it.inventory_item_id,
+          (restoreById.get(it.inventory_item_id) || 0) + qty
+        );
+      }
 
       setInventory((prev) =>
         prev
@@ -1528,11 +1922,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               item.id !== tradeInId && item.origin_sale_id !== saleId
           )
           .map((item) => {
-            if (item.id !== targetSale.sold_item_id) return item;
-            const nextQty = (item.quantity || 0) + qtyToRestore;
+            const qtyToRestore = restoreById.get(item.id);
+            if (!qtyToRestore) return item;
             const updatedItem: InventoryItem = {
               ...item,
-              quantity: nextQty,
+              quantity: (item.quantity || 0) + qtyToRestore,
               status: 'in_stock',
             };
             persistTableToApi('inventory_items', updatedItem);
@@ -1544,6 +1938,107 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     // 3. Remove a venda
     setSales((prev) => prev.filter((s) => s.id !== saleId));
     deleteRowFromApi('sales', saleId);
+  };
+
+  const normalizeMethod = (label: string): PaymentMethod => {
+    const v = label.toLowerCase();
+    if (v.includes('pix')) return 'pix';
+    if (v.includes('dinheiro')) return 'dinheiro';
+    if (v.includes('débito') || v.includes('debito')) return 'debito';
+    if (v.includes('crédito') || v.includes('credito')) return 'credito';
+    return 'nao_informado';
+  };
+
+  // Vendas antigas guardavam só o último recebimento do pendente: preserva-o ao criar o histórico
+  const legacyPendingPayments = (pb: SalePaymentBreakdown): PaymentRecord[] => {
+    const alreadyPaid =
+      (pb.original_pending_amount || 0) - (pb.pending_amount || 0);
+    if (!pb.pending_paid_at || alreadyPaid <= 0) return [];
+    return [
+      {
+        id: 'pay-legacy',
+        amount: Number(alreadyPaid.toFixed(2)),
+        method: normalizeMethod(pb.pending_paid_method || ''),
+        at: pb.pending_paid_at,
+      },
+    ];
+  };
+
+  const registerSaleReturn: StoreContextType['registerSaleReturn'] = ({
+    saleId,
+    lines,
+    restock,
+    refundAmount,
+    refundMethod,
+    reason,
+  }) => {
+    const sale = sales.find((x) => x.id === saleId);
+    if (!sale) return;
+
+    const currentItems = getSaleItems(sale, inventory);
+    const returnedLines: SaleReturn['items'] = [];
+    const restockById = new Map<string, number>();
+
+    const nextItems = currentItems.map((it) => {
+      const line = lines.find((l) => l.saleItemId === it.id);
+      if (!line) return it;
+      const available = it.quantity - (it.returned_quantity || 0);
+      const qty = Math.max(0, Math.min(available, Number(line.quantity) || 0));
+      if (qty <= 0) return it;
+      const canRestock = restock && Boolean(it.inventory_item_id);
+      returnedLines.push({
+        sale_item_id: it.id,
+        name: it.name,
+        quantity: qty,
+        restocked: canRestock,
+      });
+      if (canRestock && it.inventory_item_id) {
+        restockById.set(
+          it.inventory_item_id,
+          (restockById.get(it.inventory_item_id) || 0) + qty
+        );
+      }
+      return { ...it, returned_quantity: (it.returned_quantity || 0) + qty };
+    });
+
+    if (returnedLines.length === 0) return;
+
+    const newReturn: SaleReturn = {
+      id: newId('ret'),
+      at: new Date().toISOString(),
+      items: returnedLines,
+      refund_amount:
+        refundMethod === 'sem_reembolso'
+          ? 0
+          : Math.max(0, Number(Number(refundAmount).toFixed(2)) || 0),
+      refund_method: refundMethod,
+      reason: reason.trim(),
+      user_name: currentUser.name,
+    };
+
+    const updatedSale: Sale = {
+      ...sale,
+      items: nextItems,
+      returns: [...(sale.returns || []), newReturn],
+    };
+    setSales((prev) => prev.map((x) => (x.id === saleId ? updatedSale : x)));
+    persistTableToApi('sales', updatedSale);
+
+    if (restockById.size > 0) {
+      setInventory((prev) =>
+        prev.map((item) => {
+          const qty = restockById.get(item.id);
+          if (!qty) return item;
+          const updated: InventoryItem = {
+            ...item,
+            quantity: (item.quantity || 0) + qty,
+            status: 'in_stock',
+          };
+          persistTableToApi('inventory_items', updated);
+          return updated;
+        })
+      );
+    }
   };
 
   const settleSalePendingAmount: StoreContextType['settleSalePendingAmount'] =
@@ -1564,12 +2059,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             Number((prevPending - paidVal).toFixed(2))
           );
 
+          const receipt: PaymentRecord = {
+            id: `pay-${nowIso}`,
+            amount: paidVal,
+            method: normalizeMethod(paymentMethodLabel),
+            at: nowIso,
+            user_name: currentUser.name,
+          };
           const updatedBreakdown: SalePaymentBreakdown = s.payment_breakdown
             ? {
                 ...s.payment_breakdown,
                 pending_amount: nextPending,
                 pending_paid_at: nowIso,
                 pending_paid_method: paymentMethodLabel,
+                pending_payments: [
+                  ...(s.payment_breakdown.pending_payments ||
+                    legacyPendingPayments(s.payment_breakdown)),
+                  receipt,
+                ],
               }
             : {
                 cash_received: 0,
@@ -1583,6 +2090,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 original_pending_amount: prevPending,
                 pending_paid_at: nowIso,
                 pending_paid_method: paymentMethodLabel,
+                pending_payments: [receipt],
               };
 
           const updatedSale: Sale = {
@@ -1606,6 +2114,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     lateFeeApplied,
     interestApplied,
     discountApplied = 0,
+    paidMethod,
   }) => {
     const nowIso = new Date().toISOString();
     setInstallments((prev) =>
@@ -1618,6 +2127,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           interest_applied: Number(interestApplied.toFixed(2)),
           discount_applied: Number(discountApplied.toFixed(2)),
           paid_at: nowIso,
+          paid_method: paidMethod || null,
           status: 'paid',
         };
         persistTableToApi('installments', updated);
@@ -1671,14 +2181,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           )
         : Number(input.parts_cost) || 0;
 
-    const effectiveStatus: ServiceOrder['status'] = hasPendingPartToBuy
-      ? 'aguardando_peca'
-      : input.status;
+    // Em orçamento a OS espera o OK do cliente antes de qualquer outra etapa
+    const effectiveStatus: ServiceOrder['status'] =
+      input.status === 'orcamento'
+        ? 'orcamento'
+        : hasPendingPartToBuy
+        ? 'aguardando_peca'
+        : input.status;
 
     const newOs: ServiceOrder = {
       ...input,
+      service_price: input.is_warranty ? 0 : input.service_price,
+      approval_token:
+        effectiveStatus === 'orcamento' ? newApprovalToken() : null,
+      approval_status: effectiveStatus === 'orcamento' ? 'pending' : null,
+      payments: [],
       id: `os-${Date.now()}`,
-      code: `OS-00${serviceOrders.length + 1}`,
+      code: nextCode(
+        serviceOrders.map((x) => x.code),
+        'OS-',
+        1,
+        3
+      ),
       parts_cost: computedPartsCost,
       status: effectiveStatus,
       created_at: new Date().toISOString(),
@@ -1739,6 +2263,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       quantityBought,
       suggestedResalePrice,
       supplierNotes,
+      paymentMethod,
+      dueDate,
     }) => {
       const targetOs = serviceOrders.find((so) => so.id === serviceOrderId);
       if (!targetOs || !targetOs.used_parts) return;
@@ -1757,6 +2283,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       // 1. Cria a peça no Estoque de Peças com histórico da compra e saldo restante após uso na OS
       const newPartItemId = `item-part-${Date.now()}`;
+      const partPurchaseEntry: PurchaseHistoryEntry = {
+        id: newId('ph'),
+        date: nowIso,
+        quantity: qtyPurchased,
+        unit_cost: cleanUnitCost,
+        extra_cost: 0,
+        supplier_or_notes: `Comprada via ${targetOs.code} (${qtyUsedInOs} un. usada na OS)${supplierNotes ? ` • ${supplierNotes}` : ''}`,
+        supplier_name: supplierNotes || undefined,
+        payment_method: paymentMethod,
+        due_date: paymentMethod === 'a_prazo' ? dueDate || null : null,
+        cost_folded: true,
+      };
+      if (
+        paymentMethod &&
+        paymentMethod !== 'a_prazo' &&
+        purchaseTotal(partPurchaseEntry) > 0
+      ) {
+        partPurchaseEntry.payments = [
+          buildPaymentRecord(
+            purchaseTotal(partPurchaseEntry),
+            paymentMethod,
+            currentUser.name
+          ),
+        ];
+      }
       const newPartInventoryItem: InventoryItem = {
         id: newPartItemId,
         investment_id: targetOs.investment_id || 'loja',
@@ -1780,16 +2331,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         quantity: remainingInStock,
         status: remainingInStock > 0 ? 'in_stock' : 'sold',
         notes: `Peça comprada para ${targetOs.code} (${targetOs.device_model}). ${supplierNotes || ''}`.trim(),
-        purchase_history: [
-          {
-            id: `ph-${Date.now()}`,
-            date: nowIso,
-            quantity: qtyPurchased,
-            unit_cost: cleanUnitCost,
-            extra_cost: 0,
-            supplier_or_notes: `Comprada via ${targetOs.code} (${qtyUsedInOs} un. usada na OS)${supplierNotes ? ` • ${supplierNotes}` : ''}`,
-          },
-        ],
+        purchase_history: [partPurchaseEntry],
         created_at: nowIso,
       };
 
@@ -1897,27 +2439,185 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     id,
     partial
   ) => {
-    setServiceOrders((prev) =>
-      prev.map((so) => {
-        if (so.id !== id) return so;
-        const completedAt =
-          partial.status === 'pronto' || partial.status === 'entregue'
-            ? so.completed_at || new Date().toISOString()
-            : so.completed_at;
-        const updated: ServiceOrder = {
-          ...so,
-          ...partial,
-          completed_at: completedAt,
-        };
-        persistTableToApi('service_orders', updated);
-        return updated;
-      })
-    );
+    const target = serviceOrders.find((so) => so.id === id);
+    if (!target) return;
+
+    const next: Partial<ServiceOrder> = { ...partial };
+    const stockDeltas = new Map<string, number>();
+
+    if (partial.used_parts) {
+      // Peças alteradas na edição: baixa (ou devolve) a diferença no estoque
+      const before = stockPartQuantities(target.used_parts);
+      const after = stockPartQuantities(partial.used_parts);
+      const ids = new Set([...before.keys(), ...after.keys()]);
+      ids.forEach((itemId) => {
+        const delta = (after.get(itemId) || 0) - (before.get(itemId) || 0);
+        if (delta !== 0) stockDeltas.set(itemId, delta);
+      });
+      next.parts_cost = sumPartsCost(partial.used_parts);
+
+      const stillWaiting = partial.used_parts.some(
+        (p) => p.need_to_buy && !p.bought
+      );
+      const status = next.status || target.status;
+      if (stillWaiting && status === 'em_bancada') {
+        next.status = 'aguardando_peca';
+      }
+    }
+
+    const nextStatus = next.status || target.status;
+    const completedAt =
+      nextStatus === 'pronto' || nextStatus === 'entregue'
+        ? target.completed_at || new Date().toISOString()
+        : target.completed_at;
+    const updatedOs: ServiceOrder = {
+      ...target,
+      ...next,
+      service_price: (next.is_warranty ?? target.is_warranty)
+        ? 0
+        : next.service_price ?? target.service_price,
+      completed_at: completedAt,
+    };
+
+    setServiceOrders((prev) => prev.map((so) => (so.id === id ? updatedOs : so)));
+    persistTableToApi('service_orders', updatedOs);
+
+    // Reforma interna: o custo das peças acompanha o custo de reparo do aparelho
+    const repairCostDiff =
+      target.order_type === 'internal_stock' && target.inventory_item_id
+        ? (updatedOs.parts_cost || 0) - (target.parts_cost || 0)
+        : 0;
+
+    if (stockDeltas.size > 0 || repairCostDiff !== 0) {
+      setInventory((prev) =>
+        prev.map((item) => {
+          const delta = stockDeltas.get(item.id);
+          const isRepairedDevice =
+            repairCostDiff !== 0 && item.id === target.inventory_item_id;
+          if (!delta && !isRepairedDevice) return item;
+
+          let updated: InventoryItem = item;
+          if (delta) {
+            const remaining = Math.max(0, (item.quantity || 0) - delta);
+            updated = {
+              ...updated,
+              quantity: remaining,
+              status: remaining <= 0 ? 'sold' : 'in_stock',
+            };
+          }
+          if (isRepairedDevice) {
+            updated = {
+              ...updated,
+              repair_cost: Math.max(0, (item.repair_cost || 0) + repairCostDiff),
+            };
+          }
+          persistTableToApi('inventory_items', updated);
+          return updated;
+        })
+      );
+    }
   };
 
-  const deleteServiceOrder: StoreContextType['deleteServiceOrder'] = (id) => {
+  const deleteServiceOrder: StoreContextType['deleteServiceOrder'] = (
+    id,
+    options = { restoreParts: true }
+  ) => {
+    const target = serviceOrders.find((so) => so.id === id);
+
+    if (target && options.restoreParts !== false) {
+      // Devolve ao estoque as peças que estavam separadas/usadas nesta OS
+      const restoreById = new Map<string, number>();
+      for (const part of target.used_parts || []) {
+        if (!part.inventory_item_id) continue;
+        if (part.need_to_buy && !part.bought) continue;
+        restoreById.set(
+          part.inventory_item_id,
+          (restoreById.get(part.inventory_item_id) || 0) +
+            (Number(part.quantity) || 1)
+        );
+      }
+      if (restoreById.size > 0) {
+        setInventory((prev) =>
+          prev.map((item) => {
+            const qty = restoreById.get(item.id);
+            if (!qty) return item;
+            const updated: InventoryItem = {
+              ...item,
+              quantity: (item.quantity || 0) + qty,
+              status: 'in_stock',
+            };
+            persistTableToApi('inventory_items', updated);
+            return updated;
+          })
+        );
+      }
+    }
+
     setServiceOrders((prev) => prev.filter((so) => so.id !== id));
     deleteRowFromApi('service_orders', id);
+  };
+
+  const receiveServiceOrderPayment: StoreContextType['receiveServiceOrderPayment'] =
+    ({ serviceOrderId, amount, method }) => {
+      const target = serviceOrders.find((so) => so.id === serviceOrderId);
+      const value = Math.max(0, Number(amount) || 0);
+      if (!target || value <= 0) return;
+      const updated: ServiceOrder = {
+        ...target,
+        payments: [
+          ...(target.payments || []),
+          buildPaymentRecord(value, method, currentUser.name),
+        ],
+      };
+      setServiceOrders((prev) =>
+        prev.map((so) => (so.id === serviceOrderId ? updated : so))
+      );
+      persistTableToApi('service_orders', updated);
+    };
+
+  const requestServiceOrderApproval: StoreContextType['requestServiceOrderApproval'] =
+    (serviceOrderId) => {
+      const target = serviceOrders.find((so) => so.id === serviceOrderId);
+      if (!target || target.order_type !== 'customer') return null;
+      if (target.status === 'pronto' || target.status === 'entregue') return null;
+
+      const token = target.approval_token || newApprovalToken();
+      const updated: ServiceOrder = {
+        ...target,
+        approval_token: token,
+        approval_status: 'pending',
+        approval_at: null,
+        approval_note: null,
+        status: 'orcamento',
+      };
+      setServiceOrders((prev) =>
+        prev.map((so) => (so.id === serviceOrderId ? updated : so))
+      );
+      persistTableToApi('service_orders', updated);
+      return token;
+    };
+
+  const addCashMovement: StoreContextType['addCashMovement'] = (input) => {
+    const amount = Math.max(0, Number(Number(input.amount).toFixed(2)) || 0);
+    if (amount <= 0) return;
+    const movement: CashMovement = {
+      id: newId('cash'),
+      kind: input.kind,
+      direction: input.direction,
+      method: input.method,
+      amount,
+      description: input.description.trim(),
+      user_id: currentUser.id,
+      user_name: currentUser.name,
+      created_at: new Date().toISOString(),
+    };
+    setCashMovements((prev) => [movement, ...prev]);
+    persistTableToApi('cash_movements', movement);
+  };
+
+  const deleteCashMovement: StoreContextType['deleteCashMovement'] = (id) => {
+    setCashMovements((prev) => prev.filter((m) => m.id !== id));
+    deleteRowFromApi('cash_movements', id);
   };
 
   const recordCollectionSent: StoreContextType['recordCollectionSent'] = (
@@ -1974,6 +2674,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             withdrawals,
             serviceOrders,
             collectionLogs,
+            cashMovements,
           },
         }),
       });
@@ -2000,6 +2701,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setInstallments([]);
     setServiceOrders([]);
     setCollectionLogs([]);
+    setCashMovements([]);
     localStorage.removeItem(STORAGE_KEY);
     fetch('/api/store', {
       method: 'POST',
@@ -2014,6 +2716,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         isHydrated,
         supabaseConnected,
         isAuthenticated,
+        schemaOutdated,
+        syncError,
+        clearSyncError: () => setSyncError(null),
+        refreshData: loadData,
         settings,
         users,
         currentUser,
@@ -2031,6 +2737,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         installments,
         serviceOrders,
         collectionLogs,
+        cashMovements,
         updateSettings,
         addUser,
         updateUser,
@@ -2050,6 +2757,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         updateInventoryItem,
         deleteInventoryItem,
         addPurchaseToInventoryItem,
+        payPurchase,
         updatePurchaseInInventoryItem,
         deletePurchaseFromInventoryItem,
         createSaleWithTradeIn,
@@ -2057,6 +2765,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         updateSale,
         deleteSale,
         settleSalePendingAmount,
+        registerSaleReturn,
         payInstallment,
         markInstallmentLoss,
         updateInstallment,
@@ -2065,6 +2774,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         updateServiceOrder,
         deleteServiceOrder,
         updateServiceOrderStatus,
+        receiveServiceOrderPayment,
+        requestServiceOrderApproval,
+        addCashMovement,
+        deleteCashMovement,
         confirmServiceOrderPartPurchase,
         recordCollectionSent,
         syncAllToSupabase,

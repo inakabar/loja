@@ -19,9 +19,15 @@ import { formatCurrencyBRL } from '@/lib/calculators/spintax-whatsapp';
 import {
   InventoryItem,
   PurchaseHistoryEntry,
-  PRODUCT_SUBCATEGORY_LABELS,
   ProductSubcategory,
+  getProductSubcategories,
+  getSubcategoryLabel,
 } from '@/types/domain';
+import {
+  PurchasePaymentChoice,
+  PurchasePaymentFields,
+} from '@/components/purchases/PurchasePaymentFields';
+import Link from 'next/link';
 
 export default function EstoquePage() {
   const {
@@ -36,7 +42,11 @@ export default function EstoquePage() {
     addPurchaseToInventoryItem,
     updatePurchaseInInventoryItem,
     deletePurchaseFromInventoryItem,
+    settings,
   } = useStore();
+  const subcategoryOptions = getProductSubcategories(settings);
+  const firstSubOf = (cat: 'device' | 'accessory' | 'part') =>
+    subcategoryOptions.find((o) => o.category === cat)?.key || 'outros';
 
   const isAdmin = hasRole('admin');
 
@@ -81,6 +91,16 @@ export default function EstoquePage() {
   const [buyExtraCost, setBuyExtraCost] = useState('0');
   const [buySuggestedPrice, setBuySuggestedPrice] = useState('0');
   const [buySupplierNotes, setBuySupplierNotes] = useState('');
+  const [buySupplierName, setBuySupplierName] = useState('');
+  const [buyPaymentMethod, setBuyPaymentMethod] =
+    useState<PurchasePaymentChoice>('pix');
+  const [buyDueDate, setBuyDueDate] = useState('');
+
+  // Pagamento da compra inicial no cadastro do produto
+  const [newSupplierName, setNewSupplierName] = useState('');
+  const [newPaymentMethod, setNewPaymentMethod] =
+    useState<PurchasePaymentChoice>('pix');
+  const [newDueDate, setNewDueDate] = useState('');
 
   // Modal Editar Produto / Lançar Custos de Manutenção/Peças
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
@@ -162,7 +182,7 @@ export default function EstoquePage() {
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       const text =
-        `${item.brand} ${item.model} ${item.color} ${item.storage} ${item.imei || ''} ${PRODUCT_SUBCATEGORY_LABELS[sub] || ''}`.toLowerCase();
+        `${item.brand} ${item.model} ${item.color} ${item.storage} ${item.imei || ''} ${getSubcategoryLabel(settings, sub)}`.toLowerCase();
       if (!text.includes(q)) return false;
     }
 
@@ -178,7 +198,7 @@ export default function EstoquePage() {
         : visibleInvestments[0]?.id || 'loja'
     );
     setProductType('device');
-    setSubcategory('celular');
+    setSubcategory(firstSubOf('device'));
     setBrand('Apple');
     setModel('');
     setStorage('128GB');
@@ -196,7 +216,7 @@ export default function EstoquePage() {
   const handleSwitchProductType = (type: 'device' | 'accessory' | 'part') => {
     setProductType(type);
     if (type === 'accessory') {
-      setSubcategory('capinha');
+      setSubcategory(firstSubOf('accessory'));
       setBrand('Acessório');
       setStorage('');
       setImei('');
@@ -206,7 +226,7 @@ export default function EstoquePage() {
       setSuggestedPrice('50');
       setQuantity('10');
     } else if (type === 'part') {
-      setSubcategory('peca_tela');
+      setSubcategory(firstSubOf('part'));
       setBrand('Peça');
       setStorage('');
       setImei('');
@@ -216,7 +236,7 @@ export default function EstoquePage() {
       setSuggestedPrice('280');
       setQuantity('3');
     } else {
-      setSubcategory('celular');
+      setSubcategory(firstSubOf('device'));
       setBrand('Apple');
       setStorage('128GB');
       setBattery('100');
@@ -255,7 +275,14 @@ export default function EstoquePage() {
       quantity: Number(quantity) || 1,
       status: 'in_stock',
       notes: costNotes.trim() || undefined,
+      initialPurchase: {
+        supplier_name: newSupplierName.trim() || undefined,
+        payment_method: newPaymentMethod,
+        due_date: newDueDate || null,
+      },
     });
+    setNewSupplierName('');
+    setNewDueDate('');
     if (filterInvId !== 'all' && filterInvId !== targetInv) {
       setFilterInvId('all');
     }
@@ -273,6 +300,9 @@ export default function EstoquePage() {
     setBuyExtraCost('0');
     setBuySuggestedPrice(String(item.suggested_price || 0));
     setBuySupplierNotes('');
+    setBuySupplierName('');
+    setBuyPaymentMethod('pix');
+    setBuyDueDate('');
   };
 
   const handleSaveNewPurchase = (e: React.FormEvent) => {
@@ -284,6 +314,9 @@ export default function EstoquePage() {
       extra_cost: Number(buyExtraCost) || 0,
       suggested_price: Number(buySuggestedPrice) || 0,
       supplier_or_notes: buySupplierNotes.trim() || undefined,
+      supplier_name: buySupplierName.trim() || undefined,
+      payment_method: buyPaymentMethod,
+      due_date: buyDueDate || null,
     });
     setPurchasingItem(null);
   };
@@ -345,13 +378,22 @@ export default function EstoquePage() {
             Cadastre produtos uma única vez e vá inserindo novas compras associadas a cada produto (com histórico de lotes e custos).
           </p>
         </div>
-        <button
-          onClick={handleOpenNewModal}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Cadastrar Novo Produto</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/compras"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold"
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>Compras & Contas a Pagar</span>
+          </Link>
+          <button
+            onClick={handleOpenNewModal}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Cadastrar Novo Produto</span>
+          </button>
+        </div>
       </div>
 
       {/* Barra de Filtros Granulares + Busca */}
@@ -435,7 +477,7 @@ export default function EstoquePage() {
                 <th className="py-2.5 px-3">Subcategoria & Uso</th>
                 <th className="py-2.5 px-3">Origem</th>
                 <th className="py-2.5 px-3 text-center">Saldo Qtd</th>
-                <th className="py-2.5 px-3 text-right">Custo Unit.</th>
+                <th className="py-2.5 px-3 text-right">Custo Médio</th>
                 <th className="py-2.5 px-3 text-right">Custos Extras</th>
                 <th className="py-2.5 px-3 text-right">Preço Tabelado</th>
                 <th className="py-2.5 px-3">Status</th>
@@ -502,7 +544,7 @@ export default function EstoquePage() {
 
                       <td className="py-2.5 px-3">
                         <div className="font-bold text-slate-800 text-[11px]">
-                          {PRODUCT_SUBCATEGORY_LABELS[sub]}
+                          {getSubcategoryLabel(settings, sub)}
                         </div>
                         {allowsCrediario ? (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold mt-0.5">
@@ -695,13 +737,22 @@ export default function EstoquePage() {
                 </div>
               </div>
 
+              <PurchasePaymentFields
+                supplierName={buySupplierName}
+                onSupplierNameChange={setBuySupplierName}
+                paymentMethod={buyPaymentMethod}
+                onPaymentMethodChange={setBuyPaymentMethod}
+                dueDate={buyDueDate}
+                onDueDateChange={setBuyDueDate}
+              />
+
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
-                  Fornecedor / Observação desta Compra
+                  Observação desta Compra
                 </label>
                 <input
                   type="text"
-                  placeholder="Ex: Fornecedor SP — Lote com 10 unidades"
+                  placeholder="Ex: Lote com 10 unidades, nota fiscal 123"
                   value={buySupplierNotes}
                   onChange={(e) => setBuySupplierNotes(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300"
@@ -998,13 +1049,13 @@ export default function EstoquePage() {
                     }
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white font-semibold"
                   >
-                    {Object.entries(PRODUCT_SUBCATEGORY_LABELS).map(
-                      ([key, label]) => (
-                        <option key={key} value={key}>
-                          {label}
+                    {subcategoryOptions
+                      .filter((o) => o.category === productType)
+                      .map((o) => (
+                        <option key={o.key} value={o.key}>
+                          {o.label}
                         </option>
-                      )
-                    )}
+                      ))}
                   </select>
                 </div>
 
@@ -1210,9 +1261,18 @@ export default function EstoquePage() {
                   </div>
                 </div>
 
+                <PurchasePaymentFields
+                  supplierName={newSupplierName}
+                  onSupplierNameChange={setNewSupplierName}
+                  paymentMethod={newPaymentMethod}
+                  onPaymentMethodChange={setNewPaymentMethod}
+                  dueDate={newDueDate}
+                  onDueDateChange={setNewDueDate}
+                />
+
                 <div>
                   <label className="block font-semibold text-slate-600 mb-1">
-                    Fornecedor / Detalhe de Custos (Opcional)
+                    Detalhe de Custos (Opcional)
                   </label>
                   <input
                     type="text"
@@ -1358,13 +1418,17 @@ export default function EstoquePage() {
                     }
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white font-semibold"
                   >
-                    {Object.entries(PRODUCT_SUBCATEGORY_LABELS).map(
-                      ([key, label]) => (
-                        <option key={key} value={key}>
-                          {label}
-                        </option>
+                    {subcategoryOptions
+                      .filter(
+                        (o) =>
+                          o.category === editCategory ||
+                          o.key === editSubcategory
                       )
-                    )}
+                      .map((o) => (
+                        <option key={o.key} value={o.key}>
+                          {o.label}
+                        </option>
+                      ))}
                   </select>
                 </div>
               </div>

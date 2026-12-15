@@ -25,7 +25,7 @@ import {
   generateDynamicCollectionMessage,
   generateRandomCadenceDelay,
 } from '@/lib/calculators/spintax-whatsapp';
-import { Installment } from '@/types/domain';
+import { Installment, PaymentMethod } from '@/types/domain';
 
 interface QueueItemPlan {
   installment: Installment;
@@ -77,6 +77,7 @@ export default function CobrancasPage() {
 
   const [payingInst, setPayingInst] = useState<Installment | null>(null);
   const [chargeLateFees, setChargeLateFees] = useState<boolean>(true);
+  const [paidMethod, setPaidMethod] = useState<PaymentMethod>('pix');
   const [previewPlan, setPreviewPlan] = useState<QueueItemPlan | null>(null);
 
   // Filtra ESTRITAMENTE pelas planilhas que o usuário de cobrança tem acesso!
@@ -272,6 +273,7 @@ export default function CobrancasPage() {
       lateFeeApplied: chargeLateFees ? b.lateFeeAmount : 0,
       interestApplied: chargeLateFees ? b.interestAmount : 0,
       discountApplied: 0,
+      paidMethod,
     });
     setPayingInst(null);
   };
@@ -684,6 +686,19 @@ export default function CobrancasPage() {
                 className="rounded border-slate-300 text-emerald-600"
               />
               <span>Incluir multa e juros no recebimento</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <span className="font-semibold">Recebido em</span>
+              <select
+                value={paidMethod}
+                onChange={(e) => setPaidMethod(e.target.value as PaymentMethod)}
+                className="px-2 py-1 rounded-lg border border-slate-300 bg-white font-semibold"
+              >
+                <option value="pix">PIX</option>
+                <option value="dinheiro">Dinheiro</option>
+                <option value="credito">Cartão de Crédito</option>
+                <option value="debito">Cartão de Débito</option>
+              </select>
             </label>
             <div className="flex justify-end gap-2">
               <button
